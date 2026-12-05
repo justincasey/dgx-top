@@ -509,7 +509,9 @@ async def test_waybar_shows_cluster_chrome(tmp_path: Path, monkeypatch):
         text = wb.render()
         plain = text.plain
         # Controls left, in display order, with single-word labels.
-        assert plain.startswith("s scan   +/- poll   r refresh   c clock   t theme   q quit")
+        assert plain.startswith(
+            "s scan   +/- poll   r refresh   c clock   m color   t theme   q quit"
+        )
         # Working stats right, fleet chip flush.
         assert "● 2/2" in plain
         assert plain.rstrip().endswith("● 2/2")
@@ -534,9 +536,9 @@ async def test_waybar_legend_sheds_before_stats(tmp_path: Path, monkeypatch):
         await pilot.pause()
         wb = app.query_one("#waybar", Waybar)
         expected = {
-            (132, 40): "s scan   +/- poll   r refresh   c clock   t theme   q quit",
-            (80, 40): "s scan   +/- poll   r refresh   c clock   t theme",
-            (60, 40): "s scan   +/- poll   r refresh",
+            (132, 40): "s scan   +/- poll   r refresh   c clock   m color   t theme   q quit",
+            (80, 40): "s scan   +/- poll   r refresh   c clock   m color   t theme",
+            (60, 40): "s scan   +/- poll   r refresh   c clock",
             (40, 16): "",  # fewer than two entries fit: the legend hides entirely
         }
         for (w, h), legend in expected.items():
@@ -2248,7 +2250,7 @@ def test_series_hues_distinct_quiet_and_light():
     assert hues[len(SERIES_HUES)] == hues[0]
     assert series_hue(3, quiet) == quiet.fg
     light = build_palette(get_theme("tokyo-night-light"))
-    assert series_hue(0, light) != SERIES_HUES[0]
+    assert series_hue(0, light) != SERIES_HUES[0].lower()
 
 
 def test_quiet_chart_is_monochrome():
@@ -2623,7 +2625,7 @@ async def test_nine_models_exhaust_hue_cycle_without_crash(tmp_path, monkeypatch
     from themes import series_hue
 
     specs = [(f"model-{i}", 100.0 * (9 - i), 10.0 + i) for i in range(9)]
-    hists = [[10.0 + i] * 6 for i in range(9)]
+    hists = [[10.0] * 6 for _i in range(9)]
     async with _served_models_app(tmp_path, monkeypatch, specs, hists) as app:
         serving = app.query_one("#serving", ServingBox)
         assert len(serving._models) == 9
@@ -3762,3 +3764,732 @@ async def test_quiet_switch_in_the_rail_renders_the_dash_sentinel(tmp_path: Path
         assert app.fabric_rail
         text = _plain(app.query_one(FabricRail))
         assert "—" in text
+
+
+# ─── model color lock ([[models]]) ─────────────────────────────────────────
+
+
+def _locked_config(tmp_path, models, n=2):
+    """A config with ``n`` nodes and a ``[[models]]`` block."""
+    lines = ["[app]", "poll_interval = 5", "history_length = 25"]
+    for i in range(1, n + 1):
+        lines += [
+            "[[nodes]]",
+            f'label = "node-{i}"',
+            f'ssh_target = "node-{i}"',
+            f'vllm_url = "http://192.0.2.{i}:8000"',
+        ]
+        if i > 1:
+            lines.append("worker = true")
+    for name, color in models:
+        lines += ["[[models]]", f'name = "{name}"']
+        if color is not None:
+            lines.append(f'color = "{color}"')
+    path = tmp_path / "config.toml"
+    path.write_text("\n".join(lines) + "\n")
+    return path
+
+
+@contextlib.asynccontextmanager
+async def _locked_models_app(tmp_path, monkeypatch, specs, hists, models, size=(132, 44)):
+    """Like ``_served_models_app`` but with a locked-color config."""
+    import collections
+
+    from app import DGXTop
+
+    cfg = _locked_config(tmp_path, models, max(2, len(specs)))
+    configure(cfg)
+
+    units = []
+    for i, (name, gen_total, tput) in enumerate(specs):
+        u = _unit(f"n{i}", worker=bool(i))
+        u.model_name = name
+        u.generation_tokens_total = gen_total
+        u.throughput_tok_s = tput
+        units.append(u)
+    _stub(monkeypatch, units)
+    app = DGXTop()
+    async with app.run_test(size=size) as pilot:
+        await pilot.pause()
+        await pilot.pause()
+        for (name, _g, _t), h in zip(specs, hists):
+            if h:
+                app.history[f"gen-{name}"] = collections.deque(h, maxlen=25)
+        app._update_ui()
+        yield app
+
+
+async def test_locked_model_color_is_used(tmp_path, monkeypatch):
+    """AC2: a locked model renders the locked hue in m["color"]; every other
+    model is unchanged."""
+    from app import ServingBox
+    from themes import model_color
+
+    specs = [("model-a", 300.0, 10.0), ("model-b", 200.0, 20.0)]
+    hists = [[10.0] * 6, [20.0] * 6]
+    async with _locked_models_app(
+        tmp_path, monkeypatch, specs, hists, [("model-a", "amber")]
+    ) as app:
+        serving = app.query_one("#serving", ServingBox)
+        from app import _palette_for
+
+        pal = _palette_for(app)
+        expected = model_color("amber", pal).lower()
+        got = {m["name"]: m["color"].lower() for m in serving._models}
+        assert got["model-a"] == expected
+        assert got["model-a"] != got["model-b"]
+
+
+async def test_locked_model_consumes_no_slot(tmp_path, monkeypatch):
+    """AC3: a locked model takes no slot and the auto loop skips locked hexes."""
+    from app import ServingBox
+    from themes import model_color
+
+    specs = [("model-a", 300.0, 10.0), ("model-b", 200.0, 20.0)]
+    hists = [[10.0] * 6, [20.0] * 6]
+    async with _locked_models_app(
+        tmp_path, monkeypatch, specs, hists, [("model-a", "violet")]
+    ) as app:
+        serving = app.query_one("#serving", ServingBox)
+        assert "model-a" not in app._model_hue
+        from app import _palette_for
+
+        pal = _palette_for(app)
+        locked = model_color("violet", pal).lower()
+        got = {m["name"]: m["color"].lower() for m in serving._models}
+        assert got["model-a"] == locked
+        # the auto model never equals the locked hex
+        assert got["model-b"] != locked
+        assert got["model-b"] != got["model-a"]
+
+
+async def test_locked_model_skips_auto_slot_with_same_hex(tmp_path, monkeypatch):
+    """AC3: with 8 live models and one locked to a named hex, the locked hue
+    is never reused by the auto loop (the slot holding it is skipped)."""
+    from app import ServingBox
+    from themes import model_color
+
+    specs = [(f"model-{i}", 100.0 * (9 - i), 10.0 + i) for i in range(9)]
+    hists = [[10.0] * 6 for _i in range(9)]
+    async with _locked_models_app(
+        tmp_path, monkeypatch, specs, hists, [("model-0", "teal")]
+    ) as app:
+        serving = app.query_one("#serving", ServingBox)
+        assert "model-0" not in app._model_hue
+        from app import _palette_for
+
+        pal = _palette_for(app)
+        locked = model_color("teal", pal).lower()
+        got = [m["color"].lower() for m in serving._models]
+        assert got[0] == locked
+        assert locked not in got[1:], got
+
+
+async def test_locked_model_name_is_case_insensitive(tmp_path, monkeypatch):
+    """AC2: a lock matches case-insensitively."""
+    from app import ServingBox
+
+    specs = [("model-a", 300.0, 10.0)]
+    hists = [[10.0] * 6]
+    async with _locked_models_app(
+        tmp_path, monkeypatch, specs, hists, [("MODEL-A", "rose")]
+    ) as app:
+        serving = app.query_one("#serving", ServingBox)
+        from app import _palette_for
+        from themes import model_color
+
+        pal = _palette_for(app)
+        assert serving._models[0]["color"] == model_color("rose", pal).lower()
+
+
+async def test_locked_model_skips_auto_slot_with_same_hex_live_scoped(tmp_path, monkeypatch):
+    """AC3: a non-live lock is inert — only live-locked hexes skip the auto
+    cycle. Eight non-live locks + two live auto models → slots 0 and 1."""
+    from app import ServingBox
+
+    specs = [("model-a", 100.0, 10.0), ("model-b", 200.0, 20.0)]
+    hists = [[10.0] * 6, [20.0] * 6]
+    locks = [(f"dead-{i}", "violet" if i % 2 == 0 else "cyan") for i in range(8)]
+    async with _locked_models_app(tmp_path, monkeypatch, specs, hists, locks) as app:
+        serving = app.query_one("#serving", ServingBox)
+        assert "model-a" in app._model_hue
+        assert "model-b" in app._model_hue
+        assert app._model_hue["model-a"] == 0
+        assert app._model_hue["model-b"] == 1
+        got = {m["name"]: m["color"].lower() for m in serving._models}
+        from app import _palette_for
+        from themes import series_hue
+
+        pal = _palette_for(app)
+        assert got["model-a"] == series_hue(0, pal).lower()
+        assert got["model-b"] == series_hue(1, pal).lower()
+
+
+async def test_locked_model_all_hues_locked_falls_back(tmp_path, monkeypatch):
+    """AC3: when every hue is locked by live models, the auto loop's fallback
+    (0) still applies — no crash, and the auto model renders a locked hue."""
+    from app import ServingBox
+
+    specs = [(f"model-{i}", 100.0 * (9 - i), 10.0 + i) for i in range(9)]
+    hists = [[10.0] * 6 for _i in range(9)]
+    locks = [
+        (f"model-{i}", ["violet", "magenta", "cyan", "green", "amber", "blue", "rose", "teal"][i])
+        for i in range(8)
+    ]
+    async with _locked_models_app(tmp_path, monkeypatch, specs, hists, locks) as app:
+        serving = app.query_one("#serving", ServingBox)
+        # 8 live locked models consume no slots; the 9th is auto
+        assert "model-8" in app._model_hue
+        got = [m["color"].lower() for m in serving._models]
+        from app import _palette_for
+        from themes import series_hue
+
+        pal = _palette_for(app)
+        # every hue is locked by a live model, so the auto loop's fallback
+        # (0) applies — the 9th model renders slot 0's hue, which equals a
+        # live-locked hue
+        assert app._model_hue["model-8"] == 0
+        assert got[8] == series_hue(0, pal).lower()
+
+
+async def test_locked_model_runtime_reassignment_when_lock_collapses(tmp_path, monkeypatch):
+    """AC3: a held auto slot whose hue equals a live-locked hex is popped
+    and re-assigned — the runtime lock landing after the slot was held."""
+    import collections
+
+    from app import DGXTop, ServingBox
+    from config import configure, get_settings, set_model_color
+
+    specs = [("model-a", 100.0, 10.0), ("model-b", 200.0, 20.0)]
+    hists = [[10.0] * 6, [20.0] * 6]
+
+    # start unlocked: model-a takes slot 0, model-b takes slot 1
+    cfg = _locked_config(tmp_path, [], 2)
+    configure(cfg)
+
+    units = []
+    for i, (name, gen_total, tput) in enumerate(specs):
+        u = _unit(f"n{i}", worker=bool(i))
+        u.model_name = name
+        u.generation_tokens_total = gen_total
+        u.throughput_tok_s = tput
+        units.append(u)
+    _stub(monkeypatch, units)
+    app = DGXTop()
+    async with app.run_test(size=(132, 44)) as pilot:
+        await pilot.pause()
+        await pilot.pause()
+        for (name, _g, _t), h in zip(specs, hists):
+            app.history[f"gen-{name}"] = collections.deque(h, maxlen=25)
+        app._update_ui()
+        assert app._model_hue.get("model-a") == 0
+        assert app._model_hue.get("model-b") == 1
+
+        # land the lock on model-b (model-a's held slot-0 hue) while
+        # model-a still holds its slot — the held-slot collision branch
+        # (app.py:3722-3724) must pop model-a off slot 0 and re-assign it.
+        set_model_color("model-b", "violet")
+        app.settings = get_settings()
+        app._update_ui()
+
+        serving = app.query_one("#serving", ServingBox)
+        assert "model-b" not in app._model_hue
+        assert app._model_hue.get("model-a") == 1
+        from app import _palette_for
+        from themes import model_color
+
+        pal = _palette_for(app)
+        locked = model_color("violet", pal).lower()
+        got = {m["name"]: m["color"].lower() for m in serving._models}
+        assert got["model-b"] == locked
+        # model-a must no longer render model-b's violet; it re-assigns
+        # to slot 1 (model-b's old hue), which is free
+        assert got["model-a"] != locked
+        assert got["model-a"] == model_color("magenta", pal).lower()
+
+
+async def test_locked_model_ten_models_no_locks(tmp_path, monkeypatch):
+    """AC3: past eight auto models the cycle repeats across free hues
+    (slot 8 reuses slot 0's hue), not a pile-up on one slot."""
+    from app import ServingBox
+
+    specs = [(f"model-{i}", 100.0 * (10 - i), 10.0 + i) for i in range(10)]
+    hists = [[10.0] * 6 for _i in range(10)]
+    async with _locked_models_app(tmp_path, monkeypatch, specs, hists, []) as app:
+        serving = app.query_one("#serving", ServingBox)
+        got = [m["color"].lower() for m in serving._models]
+        assert len(got) == 10
+        from app import _palette_for
+        from themes import series_hue
+
+        pal = _palette_for(app)
+        # slot 0..7 each hold a distinct hue; slot 8 reuses slot 0's hue;
+        # slot 9 reuses slot 1's hue
+        assert got[0] == series_hue(0, pal).lower()
+        assert got[8] == series_hue(0, pal).lower()
+        assert got[9] == series_hue(1, pal).lower()
+
+
+async def _picker_open_color_list(pilot, screen):
+    """Step the two-level picker into model-a's color list."""
+    option_list = screen.query_one("#model-color-list")
+    option_list.highlighted = option_list.get_option_index("model:model-a")
+    await pilot.press("enter")
+    await pilot.pause()
+
+
+async def test_picker_rows_show_current_color_and_source(tmp_path, monkeypatch):
+    """AC4: each model's row shows its current color and source (locked/auto)."""
+    from app import ModelColorScreen, _palette_for
+
+    async with _picker_app(tmp_path, monkeypatch) as (app, pilot):
+        await pilot.press("m")
+        await pilot.pause()
+        screen = app.screen
+        assert isinstance(screen, ModelColorScreen)
+        option_list = screen.query_one("#model-color-list")
+        rows = [o for o in option_list.options if o.id is not None]
+        # the row carries the auto hue itself, not just the source label
+        from themes import series_hue
+
+        auto_hue = series_hue(app._model_hue["model-a"], _palette_for(app)).lower()
+        assert any(
+            "model-a" in o.prompt.plain
+            and "auto" in o.prompt.plain
+            and auto_hue in o.prompt.plain.lower()
+            for o in rows
+        ), [o.prompt.plain for o in rows]
+
+    async with _picker_app(tmp_path, monkeypatch, [("model-a", "violet")]) as (app, pilot):
+        await pilot.press("m")
+        await pilot.pause()
+        screen = app.screen
+        option_list = screen.query_one("#model-color-list")
+        rows = [o for o in option_list.options if o.id is not None]
+        from themes import model_color
+
+        locked_hue = model_color("violet", _palette_for(app)).lower()
+        assert any(
+            "model-a" in o.prompt.plain
+            and "locked" in o.prompt.plain
+            and locked_hue in o.prompt.plain.lower()
+            for o in rows
+        ), [o.prompt.plain for o in rows]
+
+
+async def test_picker_simulated_write_refuses_and_notifies(tmp_path, monkeypatch):
+    """AC4/AC5: under --simulate the write is refused and the notification says simulation."""
+    import app as app_module
+    import config as cfg_module
+
+    path = tmp_path / "config.toml"
+    _locked_config(tmp_path, [], 2)
+    before = path.read_bytes()
+    cfg_module.configure(path, simulate=2)
+    try:
+        u = _unit("head")
+        u.model_name = "model-a"
+        u.generation_tokens_total = 300.0
+        u.throughput_tok_s = 10.0
+        w = _unit("worker", worker=True)
+        w.model_name = "model-a"
+        w.generation_tokens_total = 100.0
+        w.throughput_tok_s = 5.0
+        _stub(monkeypatch, [u, w])
+        app = app_module.DGXTop()
+        async with app.run_test(size=(132, 44)) as pilot:
+            await pilot.pause()
+            await pilot.pause()
+            import collections
+
+            app.history["gen-model-a"] = collections.deque([10.0] * 6, maxlen=25)
+            app._update_ui()
+            await pilot.press("m")
+            await pilot.pause()
+            screen = app.screen
+            option_list = screen.query_one("#model-color-list")
+            option_list.highlighted = option_list.get_option_index("model:model-a")
+            await pilot.press("enter")
+            await pilot.pause()
+            option_list = screen.query_one("#model-color-list")
+            option_list.highlighted = option_list.get_option_index("color:0")
+            await pilot.press("enter")
+            await pilot.pause()
+            await pilot.press("y")
+            await pilot.pause()
+            await pilot.pause()
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            messages = [n.message for n in app._notifications]
+            assert any("simulation: not saved" in m for m in messages), messages
+            assert path.read_bytes() == before
+    finally:
+        cfg_module.configure(path)
+
+
+# ─── model color picker (m) ──────────────────────────────────────────────
+
+
+@contextlib.asynccontextmanager
+async def _picker_app(tmp_path, monkeypatch, models=None):
+    """An app with one served model (model-a) and a writable config."""
+    import collections
+
+    from app import DGXTop
+
+    cfg = _locked_config(tmp_path, models or [], 2)
+    configure(cfg)
+    u = _unit("head")
+    u.model_name = "model-a"
+    u.generation_tokens_total = 300.0
+    u.throughput_tok_s = 10.0
+    w = _unit("worker", worker=True)
+    w.model_name = "model-a"
+    w.generation_tokens_total = 100.0
+    w.throughput_tok_s = 5.0
+    _stub(monkeypatch, [u, w])
+    app = DGXTop()
+    async with app.run_test(size=(132, 44)) as pilot:
+        await pilot.pause()
+        await pilot.pause()
+        app.history["gen-model-a"] = collections.deque([10.0] * 6, maxlen=25)
+        app._update_ui()
+        yield app, pilot
+
+
+async def test_picker_opens_and_lists_live_models(tmp_path, monkeypatch):
+    """AC4: `m` opens the picker listing the live model with its source."""
+    from app import ModelColorScreen
+
+    # a configured-but-not-live lock must not appear in the picker
+    async with _picker_app(tmp_path, monkeypatch, [("ghost", "cyan")]) as (app, pilot):
+        await pilot.press("m")
+        await pilot.pause()
+        screen = app.screen
+        assert isinstance(screen, ModelColorScreen)
+        option_list = screen.query_one("#model-color-list")
+        options = list(option_list.options)
+
+        def row_text(option) -> str:
+            prompt = option.prompt
+            return prompt.plain if hasattr(prompt, "plain") else str(prompt)
+
+        # one enabled row per live model: selecting it opens the color list
+        model_rows = [o for o in options if o.id is not None]
+        assert [o.id for o in model_rows] == ["model:model-a"]
+        assert any("model-a" in row_text(o) for o in model_rows)
+        assert not any("ghost" in row_text(o) for o in options)
+
+
+async def test_picker_never_stacks(tmp_path, monkeypatch):
+    """AC4: `m` while another modal is up does not push a second screen."""
+    from app import ClockScreen
+
+    async with _picker_app(tmp_path, monkeypatch) as (app, pilot):
+        app.push_screen(ClockScreen(2200))
+        await pilot.pause()
+        await pilot.press("m")
+        await pilot.pause()
+        assert isinstance(app.screen, ClockScreen)
+
+
+async def test_picker_enter_shows_confirm_hint(tmp_path, monkeypatch):
+    """AC4: enter on a cycle option shows a confirm hint naming model+color."""
+
+    async with _picker_app(tmp_path, monkeypatch) as (app, pilot):
+        await pilot.press("m")
+        await pilot.pause()
+        screen = app.screen
+        await _picker_open_color_list(pilot, screen)
+        option_list = screen.query_one("#model-color-list")
+        # all eight named colors are offered, plus back
+        ids = [o.id for o in option_list.options if o.id is not None]
+        assert ids == [f"color:{i}" for i in range(8)] + ["back"], ids
+        option_list.highlighted = option_list.get_option_index("color:0")
+        await pilot.press("enter")
+        await pilot.pause()
+        hint = screen.query_one("#model-color-hint").render().plain
+        assert "model-a" in hint
+        assert "Set" in hint
+        assert "violet" in hint
+        assert "[y/n]" in hint
+
+
+async def test_picker_picks_any_named_color_and_back_returns(tmp_path, monkeypatch):
+    """The color list offers every named color; picking amber writes amber
+    (a direct choice, not a cycle step), and back returns to the model list."""
+    from app import ModelColorScreen
+
+    writes = []
+
+    def fake_save(path, name, color):
+        writes.append((name, color))
+
+    import app as app_module
+
+    monkeypatch.setattr(app_module, "save_model_color", fake_save)
+    async with _picker_app(tmp_path, monkeypatch) as (app, pilot):
+        await pilot.press("m")
+        await pilot.pause()
+        screen = app.screen
+        await _picker_open_color_list(pilot, screen)
+        option_list = screen.query_one("#model-color-list")
+        # amber is index 4 in the named set
+        option_list.highlighted = option_list.get_option_index("color:4")
+        await pilot.press("enter")
+        await pilot.pause()
+        hint = screen.query_one("#model-color-hint").render().plain
+        assert "amber" in hint
+        # n declines, then back returns to the model list
+        await pilot.press("n")
+        await pilot.pause()
+        option_list.highlighted = option_list.get_option_index("back")
+        await pilot.press("enter")
+        await pilot.pause()
+        option_list = screen.query_one("#model-color-list")
+        assert option_list.get_option_index("model:model-a") >= 0
+        # pick amber for real and confirm
+        await _picker_open_color_list(pilot, screen)
+        option_list = screen.query_one("#model-color-list")
+        option_list.highlighted = option_list.get_option_index("color:4")
+        await pilot.press("enter")
+        await pilot.pause()
+        await pilot.press("y")
+        await pilot.pause()
+        await pilot.pause()
+        await pilot.pause()
+        assert not isinstance(app.screen, ModelColorScreen)
+        assert writes == [("model-a", "amber")], writes
+        assert app.settings.models[0].color == "#e8a83b"
+
+
+async def test_picker_y_writes_and_dismisses(tmp_path, monkeypatch):
+    """AC4/AC5: `y` writes the entry, notifies, and repolls."""
+    from app import ModelColorScreen
+
+    writes = []
+
+    def fake_save(path, name, color):
+        writes.append((name, color))
+
+    import app as app_module
+
+    monkeypatch.setattr(app_module, "save_model_color", fake_save)
+    repoll_count = 0
+    orig_request_poll = app_module.DGXTop._request_poll
+
+    def counting_poll(self):
+        nonlocal repoll_count
+        repoll_count += 1
+        orig_request_poll(self)
+
+    monkeypatch.setattr(app_module.DGXTop, "_request_poll", counting_poll)
+    async with _picker_app(tmp_path, monkeypatch) as (app, pilot):
+        await pilot.press("m")
+        await pilot.pause()
+        screen = app.screen
+        await _picker_open_color_list(pilot, screen)
+        option_list = screen.query_one("#model-color-list")
+        option_list.highlighted = option_list.get_option_index("color:0")
+        await pilot.press("enter")
+        await pilot.pause()
+        await pilot.press("y")
+        await pilot.pause()
+        await pilot.pause()
+        await pilot.pause()
+        await pilot.pause()
+        assert not isinstance(app.screen, ModelColorScreen)
+        assert writes == [("model-a", "violet")], writes
+        assert app.settings.models[0].color == "#8a7cff"
+        messages = [n.message for n in app._notifications]
+        assert any("saved to" in m and "model-a" in m for m in messages), messages
+        assert repoll_count >= 1
+
+
+async def test_picker_n_goes_back(tmp_path, monkeypatch):
+    """AC4: `n` clears the pending confirmation."""
+    from app import ModelColorScreen
+
+    async with _picker_app(tmp_path, monkeypatch) as (app, pilot):
+        await pilot.press("m")
+        await pilot.pause()
+        screen = app.screen
+        await _picker_open_color_list(pilot, screen)
+        option_list = screen.query_one("#model-color-list")
+        option_list.highlighted = option_list.get_option_index("color:0")
+        await pilot.press("enter")
+        await pilot.pause()
+        await pilot.press("n")
+        await pilot.pause()
+        assert screen._model_color_pending is None
+        assert isinstance(app.screen, ModelColorScreen)
+
+
+async def test_picker_esc_closes_without_writing(tmp_path, monkeypatch):
+    """AC4: `esc` closes without writing."""
+    from app import ModelColorScreen
+
+    writes = []
+
+    def fake_save(path, name, color):
+        writes.append((name, color))
+
+    import app as app_module
+
+    monkeypatch.setattr(app_module, "save_model_color", fake_save)
+    async with _picker_app(tmp_path, monkeypatch) as (app, pilot):
+        await pilot.press("m")
+        await pilot.pause()
+        await pilot.press("escape")
+        await pilot.pause()
+        assert not isinstance(app.screen, ModelColorScreen)
+        assert writes == []
+
+
+async def test_picker_write_failure_keeps_live_color(tmp_path, monkeypatch):
+    """AC4: a refused save leaves the live color applied and notifies."""
+    from config import ConfigError
+
+    def fake_save(path, name, color):
+        raise ConfigError("cannot be edited in place")
+
+    import app as app_module
+
+    monkeypatch.setattr(app_module, "save_model_color", fake_save)
+    async with _picker_app(tmp_path, monkeypatch) as (app, pilot):
+        await pilot.press("m")
+        await pilot.pause()
+        screen = app.screen
+        await _picker_open_color_list(pilot, screen)
+        option_list = screen.query_one("#model-color-list")
+        option_list.highlighted = option_list.get_option_index("color:0")
+        await pilot.press("enter")
+        await pilot.pause()
+        await pilot.press("y")
+        await pilot.pause()
+        await pilot.pause()
+        await pilot.pause()
+        # the live color stands, the write failed, and the notification names the reason
+        assert app.settings.models[0].color == "#8a7cff"
+        notes = [(n.message, n.severity) for n in app._notifications]
+        assert any(
+            "config not saved" in m and "cannot be edited in place" in m for m, _ in notes
+        ), notes
+        assert any("config not saved" in m and sev == "warning" for m, sev in notes), notes
+
+
+async def test_picker_locked_model_marks_current_and_offers_clear(tmp_path, monkeypatch):
+    """AC4: a locked model's color list marks the current color and offers clear."""
+
+    async with _picker_app(tmp_path, monkeypatch, [("model-a", "violet")]) as (app, pilot):
+        await pilot.press("m")
+        await pilot.pause()
+        screen = app.screen
+        await _picker_open_color_list(pilot, screen)
+        option_list = screen.query_one("#model-color-list")
+        ids = [o.id for o in option_list.options if o.id is not None]
+        assert ids == [f"color:{i}" for i in range(8)] + ["clear", "back"], ids
+        rows = {
+            o.id: (o.prompt.plain if hasattr(o.prompt, "plain") else str(o.prompt))
+            for o in option_list.options
+            if o.id is not None
+        }
+        # violet is the current lock (first named color)
+        assert "current" in rows["color:0"]
+        assert all("current" not in rows[f"color:{i}"] for i in range(1, 8))
+
+
+async def test_picker_color_list_marks_current_from_raw_stored_hex(tmp_path, monkeypatch):
+    """Regression: under a quiet theme the palette-resolved hue collapses to
+    fg, so the current-color marker must match the RAW stored hex — not the
+    resolved hue."""
+    from app import ModelColorScreen
+
+    lines = [
+        "[app]",
+        "poll_interval = 5",
+        "history_length = 25",
+        "quiet = true",
+        "[[nodes]]",
+        'label = "node-1"',
+        'ssh_target = "node-1"',
+        'vllm_url = "http://192.0.2.1:8000"',
+        "[[nodes]]",
+        'label = "node-2"',
+        'ssh_target = "node-2"',
+        'vllm_url = "http://192.0.2.2:8000"',
+        "worker = true",
+        "[[models]]",
+        'name = "model-a"',
+        'color = "violet"',
+    ]
+    cfg = tmp_path / "config.toml"
+    cfg.write_text("\n".join(lines) + "\n")
+    from config import configure
+
+    configure(cfg)
+    import collections
+
+    from app import DGXTop
+
+    u = _unit("head")
+    u.model_name = "model-a"
+    u.generation_tokens_total = 300.0
+    u.throughput_tok_s = 10.0
+    w = _unit("worker", worker=True)
+    w.model_name = "model-a"
+    w.generation_tokens_total = 100.0
+    w.throughput_tok_s = 5.0
+    _stub(monkeypatch, [u, w])
+    app = DGXTop()
+    async with app.run_test(size=(132, 44)) as pilot:
+        await pilot.pause()
+        await pilot.pause()
+        app.history["gen-model-a"] = collections.deque([10.0] * 6, maxlen=25)
+        app._update_ui()
+        await pilot.press("m")
+        await pilot.pause()
+        screen = app.screen
+        assert isinstance(screen, ModelColorScreen)
+        # violet's raw hex is #8a7cff; the palette-resolved hue is fg
+        assert screen._current_color("model-a") != "#8a7cff"
+        await _picker_open_color_list(pilot, screen)
+        option_list = screen.query_one("#model-color-list")
+        rows = {
+            o.id: (o.prompt.plain if hasattr(o.prompt, "plain") else str(o.prompt))
+            for o in option_list.options
+            if o.id is not None
+        }
+        assert "current" in rows["color:0"]
+        assert all("current" not in rows[f"color:{i}"] for i in range(1, 8))
+
+
+async def test_picker_clear_removes_entry(tmp_path, monkeypatch):
+    """AC4/AC5: `y` on a clear option removes the entry."""
+    from app import ModelColorScreen
+
+    writes = []
+
+    def fake_save(path, name, color):
+        writes.append((name, color))
+
+    import app as app_module
+
+    monkeypatch.setattr(app_module, "save_model_color", fake_save)
+    async with _picker_app(tmp_path, monkeypatch, [("model-a", "violet")]) as (app, pilot):
+        await pilot.press("m")
+        await pilot.pause()
+        screen = app.screen
+        await _picker_open_color_list(pilot, screen)
+        option_list = screen.query_one("#model-color-list")
+        option_list.highlighted = option_list.get_option_index("clear")
+        await pilot.press("enter")
+        await pilot.pause()
+        await pilot.press("y")
+        await pilot.pause()
+        await pilot.pause()
+        await pilot.pause()
+        assert not isinstance(app.screen, ModelColorScreen)
+        assert writes == [("model-a", None)], writes
+        assert app.settings.models == ()
