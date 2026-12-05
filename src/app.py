@@ -33,11 +33,22 @@ from config import (
     config_path,
     default_config_path,
     get_settings,
+    save_model_color,
     save_node_endpoint,
+    set_model_color,
 )
 from input_driver import ResilientLinuxDriver
 from stats import ClusterStats, MemStack, SparkUnitStats, SwitchPort, SwitchStats, mem_stack
-from themes import CUSTOM_THEMES, SERIES_HUES, Palette, blend_toward, build_palette, series_hue
+from themes import (
+    CUSTOM_THEMES,
+    MODEL_COLORS,
+    SERIES_HUES,
+    Palette,
+    blend_toward,
+    build_palette,
+    model_color,
+    series_hue,
+)
 
 log = logging.getLogger("dgx-top")
 
@@ -887,6 +898,7 @@ class Waybar(Static):
         ("+/-", "poll"),
         ("r", "refresh"),
         ("c", "clock"),
+        ("m", "color"),
         ("t", "theme"),
         ("q", "quit"),
     )
@@ -2987,6 +2999,223 @@ class ClockScreen(ModalScreen[None]):
         self.dismiss()
 
 
+class ModelColorScreen(ModalScreen[None]):
+    """Model color lock picker (``m``): lists every live model with its
+    current color and source; selecting a model opens its color list —
+    the eight named colors (the current lock marked), plus ``clear`` for
+    a locked model and ``back``. ``enter`` on a color shows the confirm
+    hint naming the model and the color; ``y`` writes the entry in place
+    (new or updated), ``n`` goes back, ``esc`` closes without writing.
+
+    Like the scan and clocks, the write is handed to an app worker so it
+    finishes after this window closes."""
+
+    DEFAULT_CSS = """
+    ModelColorScreen { align: center middle; }
+    #model-color-box {
+        width: 72; max-width: 95%; height: auto; max-height: 90%;
+        border: round $accent; background: $surface; padding: 0 1;
+    }
+    #model-color-title { height: 1; text-wrap: nowrap; text-overflow: ellipsis; }
+    #model-color-list { height: auto; max-height: 24; border: none; background: $surface; }
+    #model-color-hint { height: auto; }
+    """
+    BINDINGS = [
+        Binding("escape", "close", "Close"),
+        Binding("y,Y", "confirm", "Yes", show=False),
+        Binding("n,N", "decline", "No", show=False),
+    ]
+
+    def __init__(self) -> None:
+        super().__init__()
+        # Prefixed: plain `_nodes`-style names shadow Textual DOM internals.
+        self._model_color_pending: tuple[str, str | None] | None = None  # (name, color)
+        self._model_color_applying = False
+        self._model_color_seen: ClusterStats | None = None
+        # None = the model list; a name = that model's color list.
+        self._model_color_model: str | None = None
+        self._model_color_choices: dict[str, tuple[str, str | None]] = {}
+
+    def compose(self):
+        with Vertical(id="model-color-box"):
+            yield Static(id="model-color-title")
+            yield OptionList(id="model-color-list")
+            yield Static(id="model-color-hint")
+
+    def on_mount(self) -> None:
+        self._render_rows()
+        self.query_one("#model-color-list", OptionList).focus()
+        # The list follows the dashboard's polls (it keeps polling underneath).
+        self.set_interval(1.0, self._refresh_rows)
+
+    def _refresh_rows(self) -> None:
+        if self.app.cluster is not self._model_color_seen:
+            self._render_rows()
+
+    def _live_models(self) -> list[str]:
+        """Names of the models currently served, sorted."""
+        cluster = self.app.cluster
+        if cluster is None:
+            return []
+        names = set()
+        for u in cluster.units:
+            if u.model_hosted:
+                names.add(u.model_name or u.label)
+        return sorted(names)
+
+    def _current_color(self, name: str) -> str | None:
+        return self.app._model_color_for(name)
+
+    def _options(self) -> list[Option]:
+        pal = _palette_for(self.app)
+        live = self._live_models()
+        if self._model_color_model is not None and self._model_color_model in live:
+            return self._color_options(self._model_color_model)
+        options: list[Option] = []
+        if not live:
+            options.append(
+                Option(
+                    Text.assemble(("No models are live right now", pal.dim)),
+                    disabled=True,
+                )
+            )
+            return options
+        pad = max((len(name) for name in live), default=0)
+        for name in live:
+            color = self._current_color(name)
+            locked = color is not None
+            row = Text(name.ljust(pad), style=f"bold {pal.fg}")
+            if locked:
+                row.append("  ", style=pal.dim)
+                row.append("● ", style=color)
+                row.append(color, style=f"bold {color}")
+                row.append("  locked", style=pal.cyan)
+            else:
+                slot = self.app._model_hue.get(name)
+                hue = series_hue(slot, pal) if slot is not None else pal.fg
+                row.append("  ", style=pal.dim)
+                row.append("● ", style=hue)
+                row.append(hue, style=f"bold {hue}")
+                row.append("  auto", style=pal.dim)
+            options.append(Option(row, id=f"model:{name}"))
+        return options
+
+    def _color_options(self, name: str) -> list[Option]:
+        """The color list for one model: every named color (the current lock
+        marked), plus a clear row for a locked model and a back row."""
+        pal = _palette_for(self.app)
+        raw = self._raw_model_color(name)
+        options: list[Option] = []
+        self._model_color_choices = {}
+        for index, (color_name, hex_value) in enumerate(MODEL_COLORS.items()):
+            hue = model_color(hex_value, pal)
+            row = Text("● ", style=hue)
+            row.append(color_name.ljust(8), style=f"bold {pal.fg}")
+            row.append(hue, style=pal.dim)
+            if raw is not None and raw.lower() == hex_value.lower():
+                row.append("  current", style=pal.cyan)
+            option_id = f"color:{index}"
+            self._model_color_choices[option_id] = (name, color_name)
+            options.append(Option(row, id=option_id))
+        if raw is not None:
+            self._model_color_choices["clear"] = (name, None)
+            options.append(Option(f"Clear the lock on {name}", id="clear"))
+        options.append(Option("← back", id="back"))
+        return options
+
+    def _raw_model_color(self, name: str) -> str | None:
+        """The raw normalized hex of the lock on ``name``, or None when auto.
+        Matched against the raw MODEL_COLORS values — the palette-resolved
+        hue is not the lock's stored value (quiet collapses to fg, light
+        backgrounds darken)."""
+        for entry in self.app.settings.models:
+            if entry.color is not None and entry.name.strip().casefold() == name.strip().casefold():
+                return entry.color
+        return None
+
+    def _render_rows(self) -> None:
+        pal = _palette_for(self.app)
+        self._model_color_seen = self.app.cluster
+        live = self._live_models()
+        if self._model_color_model is not None and self._model_color_model not in live:
+            self._model_color_model = None
+        option_list = self.query_one("#model-color-list", OptionList)
+        held = option_list.highlighted_option
+        keep = held.id if held is not None else None
+        options = self._options()
+        option_list.set_options(options)
+        # Restore the highlight on the same option (or the first action row).
+        if keep is not None and any(opt.id == keep for opt in options):
+            option_list.highlighted = option_list.get_option_index(keep)
+        else:
+            first_action = next((i for i, opt in enumerate(options) if opt.id is not None), None)
+            if first_action is not None:
+                option_list.highlighted = first_action
+        title = Text("COLORS", style=f"bold {pal.accent}")
+        if self._model_color_model is not None:
+            title.append(f" · pick a color for {self._model_color_model}", style=pal.dim)
+        else:
+            n = len(live)
+            title.append(f" · {n} model{'s' if n != 1 else ''} live", style=pal.dim)
+        self.query_one("#model-color-title", Static).update(title)
+        self._render_hint()
+
+    def _render_hint(self) -> None:
+        pal = _palette_for(self.app)
+        hint = Text()
+        if self._model_color_pending is not None:
+            name, color = self._model_color_pending
+            if color is None:
+                hint.append(f"Clear the color lock on {name}? ", style=f"bold {pal.fg}")
+            else:
+                hint.append(f"Set {name} to {color}? ", style=f"bold {pal.fg}")
+            hint.append("[y/n]", style=f"bold {pal.cyan}")
+        else:
+            live = self._live_models()
+            if not live:
+                hint.append("esc close", style=pal.dim)
+            elif self._model_color_model is not None:
+                hint.append("↑↓ select · enter pick · esc close", style=pal.dim)
+            else:
+                hint.append("↑↓ select · enter open · esc close", style=pal.dim)
+        self.query_one("#model-color-hint", Static).update(hint)
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        if self._model_color_applying:
+            return
+        opt_id = event.option.id or ""
+        if not opt_id:
+            return
+        if opt_id.startswith("model:"):
+            self._model_color_model = opt_id[len("model:") :]
+            self._model_color_pending = None
+            self._render_rows()
+        elif opt_id == "back":
+            self._model_color_model = None
+            self._model_color_pending = None
+            self._render_rows()
+        elif opt_id in self._model_color_choices:
+            self._model_color_pending = self._model_color_choices[opt_id]
+            self._render_hint()
+
+    def action_confirm(self) -> None:
+        if self._model_color_pending is None or self._model_color_applying:
+            return
+        self._model_color_applying = True
+        name, color = self._model_color_pending
+        # The app owns the write: it must finish after this screen goes away.
+        self.app.start_model_color_apply(name, color)
+        self.dismiss()
+
+    def action_decline(self) -> None:
+        if self._model_color_pending is not None and not self._model_color_applying:
+            self._model_color_pending = None
+            self._render_hint()
+
+    def action_close(self) -> None:
+        self.dismiss()
+
+
 class DGXTop(App):
     """DGX Spark Cluster Inference Monitor — tiling desktop."""
 
@@ -2998,7 +3227,7 @@ class DGXTop(App):
     }
     /* `Screen` above also matches the app's modals; keep the dashboard
        visible (dimmed) behind them while it keeps polling. */
-    ScanScreen, ClockScreen { background: $background 60%; }
+    ScanScreen, ClockScreen, ModelColorScreen { background: $background 60%; }
 
     #waybar { height: 1; padding: 0; text-wrap: nowrap; text-overflow: clip; }
 
@@ -3042,6 +3271,7 @@ class DGXTop(App):
         Binding("r,R", "refresh", "Refresh"),
         Binding("s,S", "scan", "Scan"),
         Binding("c,C", "clocks", "Clocks"),
+        Binding("m,M", "model_colors", "Colors"),
     ]
 
     cluster: reactive[ClusterStats | None] = reactive(None)
@@ -3065,6 +3295,7 @@ class DGXTop(App):
         self._in_kpis = False  # _update_kpis is re-entered by _apply_tier
         self._model_hue: dict[str, int] = {}
         self._model_hue_miss: dict[str, int] = {}
+        self._model_color_applying = False  # a color write is in flight
         self._last_size = (80, 24)
         self.density = ""
         self.cols = 0
@@ -3462,33 +3693,70 @@ class DGXTop(App):
             else:
                 self.history[key].clear()
         pal = _palette_for(self)
-        # One distinct identity hue per served model (themes.SERIES_HUES
-        # cycle) — the chart line, title legend, per-model rows and inline
-        # spark all read m["color"], so this one site coordinates them. A
-        # model holds its slot for the app's lifetime (a topology change
-        # never repaints an existing line); a first-seen model takes the
-        # lowest slot free among the live models, and past eight concurrent
-        # models the hue cycle repeats.
+        # One distinct identity hue per served model — the chart line, the
+        # title legend and the per-model requests/ttft rows all read
+        # m["color"], so
+        # this one site coordinates them. A model holds its slot for the
+        # app's lifetime (a topology change never repaints an existing line);
+        # a first-seen model takes the lowest slot free among the live models,
+        # and past eight concurrent models the hue cycle repeats.
+        #
+        # A locked model ([[models]] in the config) takes the locked hue and
+        # consumes NO slot; the auto loop skips any slot whose hue equals a
+        # locked hex among the LIVE locked models, so no live auto model
+        # renders a hue a live locked model holds. Past eight live models
+        # the cycle repeats across the free hues.
+        locked = self._locked_model_colors()
+        live_names = {name.casefold() for name in reps}
+        live_locked = {n: h for n, h in locked.items() if n in live_names}
+        locked_hexes = {h.lower() for h in live_locked.values()}
         live_used: set[int] = set()
         slots: dict[str, int] = {}
         for name in sorted(reps):
+            if name.casefold() in locked:
+                # A locked model holds no slot; drop any stale mapping.
+                self._model_hue.pop(name, None)
+                continue
             held = self._model_hue.get(name)
             if held is not None and held not in live_used:
+                if series_hue(held, pal).lower() in locked_hexes:
+                    self._model_hue.pop(name, None)
+                    continue
                 slots[name] = held
                 live_used.add(held)
         for name in sorted(reps):
+            if name.casefold() in locked:
+                continue
             if name in slots:
                 continue
-            slot = next((i for i in range(len(SERIES_HUES)) if i not in live_used), None)
-            if slot is None:  # more live models than hues: sharing unavoidable
-                slot = len(slots) - len(SERIES_HUES)
+            slot = next(
+                (
+                    i
+                    for i in range(len(SERIES_HUES))
+                    if i not in live_used and series_hue(i, pal).lower() not in locked_hexes
+                ),
+                None,
+            )
+            if slot is None:  # more live models than free hues: sharing unavoidable
+                # Spread the overflow across the free hues (9th model reuses
+                # the lowest free hue, 10th the next, ...) instead of piling
+                # every extra model onto one slot; 0 only when every hue is
+                # locked (then any choice equals a live locked hue).
+                usable = [
+                    i
+                    for i in range(len(SERIES_HUES))
+                    if series_hue(i, pal).lower() not in locked_hexes
+                ]
+                slot = usable[len(slots) % len(usable)] if usable else 0
             slots[name] = slot
             self._model_hue[name] = slot
             live_used.add(slot)
         models_payload = [
             dict(
                 name=name,
-                color=series_hue(slots[name], pal),
+                color=locked[name.casefold()]
+                if name.casefold() in locked
+                else series_hue(slots[name], pal),
                 gen=list(self.history.get(f"gen-{name}", [])),
                 req=u.requests_running,
                 wait=u.requests_waiting,
@@ -3614,18 +3882,80 @@ class DGXTop(App):
 
     def action_scan(self):
         """Open the one-shot endpoint scan (never stacks on an app modal)."""
-        if not isinstance(self.screen, (ScanScreen, ClockScreen)):
+        if not isinstance(self.screen, (ScanScreen, ClockScreen, ModelColorScreen)):
             self.push_screen(ScanScreen(self.settings.nodes))
 
     def action_clocks(self):
         """Open the GPU clock ceiling menu (never stacks on an app modal, and
         never while an earlier lock/reset is still running on the nodes)."""
-        if isinstance(self.screen, (ScanScreen, ClockScreen)):
+        if isinstance(self.screen, (ScanScreen, ClockScreen, ModelColorScreen)):
             return
         if self._clock_busy:
             self.notify("GPU clock change still running", severity="warning")
             return
         self.push_screen(ClockScreen(self._clock_start_ceiling()))
+
+    def action_model_colors(self):
+        """Open the model color picker (never stacks on an app modal, and
+        never while an earlier color write is still running)."""
+        if isinstance(self.screen, (ScanScreen, ClockScreen, ModelColorScreen)):
+            return
+        if self._model_color_applying:
+            self.notify("Model color change still running", severity="warning")
+            return
+        self.push_screen(ModelColorScreen())
+
+    def _locked_model_colors(self) -> dict[str, str]:
+        """``{casefolded model name: resolved hex}`` for the locked models.
+        Resolved per poll (≤ 32 entries, each a hex parse + a blend)."""
+        pal = _palette_for(self)
+        locked: dict[str, str] = {}
+        for entry in self.settings.models:
+            if entry.color is None:
+                continue
+            locked[entry.name.strip().casefold()] = model_color(entry.color, pal)
+        return locked
+
+    def _model_color_for(self, name: str) -> str | None:
+        """The locked hue for ``name`` (resolved), or None when auto-assigned."""
+        return self._locked_model_colors().get(name.strip().casefold())
+
+    def start_model_color_apply(self, name: str, color: str | None) -> None:
+        """Run the color write in an app worker, one at a time."""
+        if self._model_color_applying:
+            return
+        self._model_color_applying = True
+        self.run_worker(self.apply_model_color(name, color), group="model-color-apply")
+
+    async def apply_model_color(self, name: str, color: str | None) -> None:
+        """Apply one model's locked color in place and, when not a simulation,
+        write it to the config file. The live color stands even when the save
+        fails; the notification says which of the two happened. Runs in an app
+        worker, so no exception may escape (a failed worker exits the app)."""
+        try:
+            try:
+                set_model_color(name, color)
+            except ConfigError as exc:
+                self.notify(f"{name} color not applied: {exc}", severity="warning")
+                return
+            self.settings = get_settings()
+            path = config_path()
+            severity = "information"
+            if path is None:
+                message = f"{name} → {color or 'auto'} applied; simulation: not saved"
+            else:
+                try:
+                    save_model_color(path, name, color)
+                except ConfigError as exc:
+                    message = f"{name} → {color or 'auto'} applied; config not saved: {exc}"
+                    severity = "warning"
+                else:
+                    message = f"{name} → {color or 'auto'} saved to {path}"
+            log.info("model color: %s", message)
+            self.notify(message, severity=severity)
+            self._request_poll()
+        finally:
+            self._model_color_applying = False
 
     def _clock_start_ceiling(self) -> int:
         """The ceiling the clocks menu opens on: the lowest lock recorded on an

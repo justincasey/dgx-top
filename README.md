@@ -1,7 +1,7 @@
 # dgx-top
 
 <p align="center">
-  <img src="dgx-top-hero.jpeg" alt="dgx-top terminal dashboard" width="75%">
+  <img src="docs/media/dgx-top-hero-4node-4x3-v2.png" alt="dgx-top monitoring a four-node DGX Spark cluster and its MikroTik fabric switch, live" width="100%">
 </p>
 
 [![CI](https://github.com/justincasey/dgx-top/actions/workflows/ci.yml/badge.svg)](https://github.com/justincasey/dgx-top/actions/workflows/ci.yml)
@@ -23,6 +23,24 @@
 - Memory-pressure and thrashing risk from Linux PSI, swap, reclaim, and fault counters
 - A per-node memory stack — weights / graphs / KV pool / other / free / reserved — built from the engine's own startup log
 - InfiniBand/RoCE link state and throughput (RX/TX rates and wire utilization) derived from sysfs without requiring `ibstat`
+
+**Up close, from a live four-Spark cluster** (REXL engine, all four nodes at 96% GPU):
+
+<p align="center">
+  <img src="docs/media/dgx-top-detail-serving.png" alt="SERVING pane: 72 tok/s generated, 96% prefix-cache hit, KV pool at 4%, TTFT p50 2.1s and p95 23.5s" width="85%">
+</p>
+
+The SERVING pane: per-token throughput, the prefix-cache hit rate, KV-pool fill,
+and TTFT p50/p95 — here with the tail past the `!!` alarm.
+
+<p align="center">
+  <img src="docs/media/dgx-top-detail-node.png" alt="Node card: GPU 96% at 67C, 110 GiB memory with the weights/graphs/KV breakdown, per-core CPU, RoCE throughput" width="55%">
+  <img src="docs/media/dgx-top-detail-switch.png" alt="Switch tile: CPU, memory, every temperature sensor, fans, and PSU state including a psu1 no-input alarm" width="55%">
+</p>
+
+Left: a node card — GPU, memory with the weights/graphs/KV stack, per-core CPU, and RoCE.
+Right: a fabric switch tile — CPU, memory, every temperature sensor, fans and PSUs,
+including a real `psu1 no-input` alarm.
 
 ## Requirements
 
@@ -160,6 +178,7 @@ worker = true
 | `chart`          | SERVING chart renderer: `oscilloscope` (default: graticule, axis, edge markers, Δ slope), `area` (four-row ramp strip) or `lines` (legacy braille); the instrumented renderers fill the spare height and move beside the rows on a wide, short pane |
 | `quiet`          | Calm the whole UI: identity hues render neutral; colour appears only on caution/critical |
 | `clock_ceiling_mhz` | Default GPU clock ceiling in MHz for the `c` menu, applied as `nvidia-smi -lgc 0,<ceiling>`, from 1500 to 2400 (default 2200); the menu opens on the recorded lock instead when the nodes have one |
+| `[[models]]`      | Optional per-model hue locks for the SERVING pane; see [Model color locks](#model-color-locks) |
 | `phys_gib`       | Physical memory per node in GiB, from 16 to 4096 (default 128); the part Linux's `MemTotal` does not show counts as reserved |
 
 Optional `[[switches]]` tables (up to 4) add network switches; their keys are listed under [Fabric switches](#fabric-switches).
@@ -228,7 +247,7 @@ title carries the model in the body foreground (per-model hues return when
 several models are served), and every window border is dim grey. The
 **waybar** rides the top and is the **only chrome**: one row with the controls
 left — single-word labels, each hotkey underlined (`s scan`, `+/- poll`,
-`r refresh`, `c clock`, `t theme`, `q quit`) — and the working stats right:
+`r refresh`, `c clock`, `m color`, `t theme`, `q quit`) — and the working stats right:
 a warn marker when a node is unreachable or hot (not while a node's first poll is still pending), gen `tok/s`, the clock-lock
 chip and the `● online/total` fleet chip. The legend gives way first, shedding
 entries from its tail, then the stats drop in order (the rate, then the lock
@@ -284,6 +303,12 @@ past 8s and `!` past 2s, and the value is bold. `tokyo-night` is the default;
 No collected telemetry or endpoint response body is written to disk.
 
 The dashboard is fluid in both axes. Two **arrangements** are chosen by width:
+
+<p align="center">
+  <img src="docs/media/dgx-top-hero-2node-16x9-v2.png" alt="The same board on a two-node cluster: wider cards, same serving pane" width="90%">
+</p>
+
+The same board on a two-node cluster — the cards grow to fill the row instead of shrinking the serving pane.
 
 - **At/above 96 columns** the SERVING card tiles as the left column (56% of the
   width) and the **node cards sit beside it to the right** — a small cluster
@@ -445,6 +470,40 @@ the scan lists them all and you choose which one the tile follows. The
 engine binds (an IP where the config says a hostname, say) lists its own live
 endpoint as `new`; confirming it simply writes the equivalent URL.
 
+## Model color locks
+
+Each served model renders in a distinct hue in the SERVING pane — chart line,
+title legend and per-model requests/ttft rows — picked from an eight-color ramp by the
+first-seen model. To pin a model to a specific color, add a `[[models]]`
+entry naming it and the color:
+
+```toml
+[[models]]
+name = "Qwen3.6-27B-Instruct"
+color = "amber"      # or a raw "#E8A83B"
+```
+
+The name matches the short model name the endpoint reports (case-insensitive).
+The color is either a name from the named set (`violet`, `magenta`, `cyan`,
+`green`, `amber`, `blue`, `rose`, `teal`) or a raw `#rrggbb` hex (normalized to
+lowercase). A locked model takes no auto-assigned slot, and the auto ramp
+skips any hue a live locked model already holds, so no auto hue collides with
+a live lock while a free ramp hue remains. Auto hues repeat when there are
+more auto-assigned models than free ramp hues — once every ramp hue is
+locked, the extra model reuses the first one and may match a live lock — or
+when two locks name the same color (the two locked models then share it).
+`quiet` collapses the locked hue to the foreground, and light themes darken it
+toward `#14161F` by 0.32 — the same rule as the auto ramp.
+
+Press `m` for the color menu. It lists every live model with its current
+color and source (`locked` or `auto`); select a model to open its color list —
+the eight named colors, with the current one marked, plus `clear` for a
+locked model and `back`. `enter` on a color asks before writing, `y` saves
+the entry in place (comments and other keys survive), `n` backs out of the
+confirmation and `esc` closes without writing. Under `--simulate` the change
+applies to the session only and nothing is written. The entry is the same one
+you would edit by hand, so the two stay in step.
+
 ## GPU clock ceiling
 
 Press `c` for the clocks menu. It lists each node's recorded lock and offers
@@ -599,6 +658,7 @@ still applies.
 | `r` | Refresh immediately |
 | `s` | Scan the nodes for inference endpoints (see [Finding inference endpoints](#finding-inference-endpoints)) |
 | `c` | Lock or reset the GPU clock ceiling on every node (see [GPU clock ceiling](#gpu-clock-ceiling)) |
+| `m` | Choose and lock the color of a served model (see [Model color locks](#model-color-locks)) |
 | `t` | Open the fuzzy theme picker (see [Themes](#switching-themes-while-running)) |
 | `q` | Quit                |
 

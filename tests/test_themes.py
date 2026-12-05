@@ -1,5 +1,7 @@
 from dataclasses import fields
 
+import pytest
+
 from themes import build_palette, get_theme, theme_names
 
 
@@ -115,3 +117,56 @@ def test_roles_are_distinct_in_the_default_theme():
         palette.warn,
     )
     assert len(set(roles)) == 6
+
+
+def test_model_color_resolves_named_and_raw_hex():
+    from themes import MODEL_COLORS, SERIES_HUES, normalize_model_color
+
+    # the named set is exactly the identity ramp: a typo or two names on
+    # one hue would render two locks identically while the picker shows
+    # them as distinct
+    assert set(MODEL_COLORS.values()) == set(SERIES_HUES)
+    for name, hex in MODEL_COLORS.items():
+        assert normalize_model_color(name) == hex.lower()
+        assert normalize_model_color(name.upper()) == hex.lower()
+    assert normalize_model_color("#8A7CFF") == "#8a7cff"
+    assert normalize_model_color(" #8a7cff ") == "#8a7cff"
+
+
+def test_model_color_rejects_unknown_and_malformed():
+    from themes import normalize_model_color
+
+    for bad in ("chartreuse", "#abc", "#1234567", "123", "true", ""):
+        with pytest.raises(ValueError):
+            normalize_model_color(bad)
+
+
+def test_model_color_quiet_collapses_to_fg():
+    from themes import build_palette, get_theme, model_color
+
+    pal = build_palette(get_theme("dgx-aeon"), quiet=True)
+    assert model_color("violet", pal) == pal.fg
+    assert model_color("#8A7CFF", pal) == pal.fg
+
+
+def test_model_color_darkens_on_light_backgrounds():
+    from themes import build_palette, get_theme, model_color
+
+    pal = build_palette(get_theme("tokyo-night-light"))
+    locked = model_color("violet", pal)
+    plain = "#8a7cff"
+    assert locked != plain
+    assert len(locked) == 7
+    # same rule as series_hue: blended 0.32 toward #14161F
+    from textual.color import Color
+
+    expected = Color.parse("#8a7cff").blend(Color.parse("#14161F"), 0.32).hex
+    assert locked == expected
+
+
+def test_model_color_keeps_exact_hex_on_dark_backgrounds():
+    from themes import build_palette, get_theme, model_color
+
+    pal = build_palette(get_theme("tokyo-night"))
+    assert model_color("#8A7CFF", pal) == "#8a7cff"
+    assert model_color("teal", pal) == "#2bb5a8"

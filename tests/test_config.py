@@ -1,7 +1,9 @@
+import os
 from pathlib import Path
 
 import pytest
 
+import config
 from config import ConfigError, load_config
 
 VALID_CONFIG = """
@@ -636,3 +638,284 @@ def test_kind_is_case_insensitive(tmp_path: Path):
 def test_exactly_four_switches_is_accepted(tmp_path: Path):
     text = VALID_CONFIG + "".join(SWITCH.replace("fabric", f"sw{i}") for i in range(4))
     assert len(load_config(_write(tmp_path, text)).switches) == 4
+
+
+# ─── [[models]] locked model colors ───────────────────────────────────────
+
+VALID_MODELS = """
+[[models]]
+name = "Qwen3.6-27B-Instruct"
+color = "violet"
+"""
+
+
+def _with_models(text: str) -> str:
+    return VALID_CONFIG + text
+
+
+def test_models_absent_is_empty_tuple(tmp_path: Path):
+    assert load_config(_write(tmp_path)).models == ()
+
+
+def test_models_named_color_loads_normalized(tmp_path: Path):
+    settings = load_config(_write(tmp_path, _with_models(VALID_MODELS)))
+    assert settings.models == (config.ModelConfig(name="Qwen3.6-27B-Instruct", color="#8a7cff"),)
+
+
+def test_models_raw_hex_is_normalized_to_lowercase(tmp_path: Path):
+    text = _with_models('[[models]]\nname = "m1"\ncolor = "#8A7CFF"\n')
+    assert load_config(_write(tmp_path, text)).models[0].color == "#8a7cff"
+
+
+def test_models_color_name_is_case_insensitive(tmp_path: Path):
+    text = _with_models('[[models]]\nname = "m1"\ncolor = "VIOLET"\n')
+    assert load_config(_write(tmp_path, text)).models[0].color == "#8a7cff"
+
+
+def test_models_absent_color_means_auto_assign(tmp_path: Path):
+    text = _with_models('[[models]]\nname = "m1"\n')
+    assert load_config(_write(tmp_path, text)).models[0].color is None
+
+
+def test_models_multiple_entries_keep_order(tmp_path: Path):
+    text = _with_models(
+        '[[models]]\nname = "a"\ncolor = "violet"\n\n[[models]]\nname = "b"\ncolor = "teal"\n'
+    )
+    models = load_config(_write(tmp_path, text)).models
+    assert [m.name for m in models] == ["a", "b"]
+    assert models[1].color == "#2bb5a8"
+
+
+def test_models_name_is_required(tmp_path: Path):
+    text = _with_models('[[models]]\ncolor = "violet"\n')
+    with pytest.raises(ConfigError, match="name must be a non-empty string"):
+        load_config(_write(tmp_path, text))
+
+
+def test_models_name_must_be_non_empty_after_stripping(tmp_path: Path):
+    text = _with_models('[[models]]\nname = "  "\n')
+    with pytest.raises(ConfigError, match="name must be a non-empty string"):
+        load_config(_write(tmp_path, text))
+
+
+def test_models_name_must_be_unique_case_insensitively(tmp_path: Path):
+    text = _with_models(
+        '[[models]]\nname = "m1"\ncolor = "violet"\n\n[[models]]\nname = "M1"\ncolor = "teal"\n'
+    )
+    with pytest.raises(ConfigError, match="must be unique"):
+        load_config(_write(tmp_path, text))
+
+
+@pytest.mark.parametrize(
+    "bad", ['"chartreuse"', '"#abc"', '"#1234567"', '"#12345"', "123", "true", "[]"]
+)
+def test_models_color_must_be_named_or_hex(tmp_path: Path, bad: str):
+    text = _with_models(f'[[models]]\nname = "m1"\ncolor = {bad}\n')
+    with pytest.raises(ConfigError, match="color must be a named color or a #rrggbb hex"):
+        load_config(_write(tmp_path, text))
+
+
+def test_models_must_be_an_array_of_tables(tmp_path: Path):
+    text = _with_models('[models]\nname = "m1"\n')
+    with pytest.raises(ConfigError, match="models must be an array"):
+        load_config(_write(tmp_path, text))
+
+
+def test_models_cap_is_32(tmp_path: Path):
+    entries = "".join(f'\n[[models]]\nname = "m{i}"\ncolor = "violet"\n' for i in range(33))
+    text = _with_models(entries)
+    with pytest.raises(ConfigError, match="up to 32"):
+        load_config(_write(tmp_path, text))
+    entries = "".join(f'\n[[models]]\nname = "m{i}"\ncolor = "violet"\n' for i in range(32))
+    assert len(load_config(_write(tmp_path, _with_models(entries))).models) == 32
+
+
+def test_models_name_must_be_a_string(tmp_path: Path):
+    text = _with_models('[[models]]\nname = 123\ncolor = "violet"\n')
+    with pytest.raises(ConfigError, match="name must be a non-empty string"):
+        load_config(_write(tmp_path, text))
+
+
+def test_models_entries_must_be_tables(tmp_path: Path):
+    # A top-level `models = ["m1"]` array whose entries are strings (not
+    # [[models]] tables) is rejected with the entry-shape error.
+    text = 'models = ["m1"]\n' + VALID_CONFIG
+    with pytest.raises(ConfigError, match=r"models\[1\] must be a TOML table"):
+        load_config(_write(tmp_path, text))
+
+
+def test_save_model_color_creates_entry_and_preserves_comments(tmp_path: Path):
+    import config as cfg
+
+    text = (
+        '# top comment\n[app]\ntheme = "tokyo-night"\n\n'
+        '[[nodes]]\nlabel = "a"\nssh_target = "a"\nvllm_url = "http://a:8000"\n\n'
+        '# models comment\n[[models]]\nname = "m1"  # keep me\ncolor = "violet"\n'
+    )
+    path = _write(tmp_path, text)
+    cfg.configure(path)
+    cfg.set_model_color("m1", "teal")
+    cfg.save_model_color(path, "m1", "teal")
+    saved = path.read_text()
+    assert "# top comment" in saved
+    assert "# models comment" in saved
+    assert 'name = "m1"  # keep me' in saved
+    assert 'color = "#2bb5a8"' in saved
+    assert cfg.get_settings().models[0].color == "#2bb5a8"
+
+
+def test_save_model_color_creates_missing_entry(tmp_path: Path):
+    import config as cfg
+
+    text = (
+        '[app]\ntheme = "tokyo-night"\n\n'
+        '[[nodes]]\nlabel = "a"\nssh_target = "a"\nvllm_url = "http://a:8000"\n'
+    )
+    path = _write(tmp_path, text)
+    cfg.configure(path)
+    cfg.set_model_color("m1", "blue")
+    cfg.save_model_color(path, "m1", "blue")
+    saved = path.read_text()
+    assert "[[models]]" in saved
+    assert 'name = "m1"' in saved
+    assert 'color = "#4aa3ff"' in saved
+
+
+def test_save_model_color_matches_entry_case_insensitively(tmp_path: Path):
+    import config as cfg
+
+    text = (
+        '[app]\ntheme = "tokyo-night"\n\n'
+        '[[nodes]]\nlabel = "a"\nssh_target = "a"\nvllm_url = "http://a:8000"\n\n'
+        '[[models]]\nname = "m1"\ncolor = "violet"\n'
+    )
+    path = _write(tmp_path, text)
+    cfg.configure(path)
+    cfg.set_model_color("M1", "teal")
+    cfg.save_model_color(path, "M1", "teal")
+    assert 'color = "#2bb5a8"' in path.read_text()
+
+
+def test_save_model_color_clear_removes_the_entry(tmp_path: Path):
+    import config as cfg
+
+    text = (
+        '[app]\ntheme = "tokyo-night"\n\n'
+        '[[nodes]]\nlabel = "a"\nssh_target = "a"\nvllm_url = "http://a:8000"\n\n'
+        '[[models]]\nname = "m1"\ncolor = "violet"\n\n'
+        '[[models]]\nname = "m2"\ncolor = "amber"\n'
+    )
+    path = _write(tmp_path, text)
+    cfg.configure(path)
+    cfg.set_model_color("m1", None)
+    cfg.save_model_color(path, "m1", None)
+    saved = path.read_text()
+    assert "m1" not in saved
+    assert "m2" in saved
+    assert 'color = "amber"' in saved
+
+
+def test_save_model_color_clear_with_no_entry_is_a_noop(tmp_path: Path):
+    import config as cfg
+
+    text = (
+        '[app]\ntheme = "tokyo-night"\n\n'
+        '[[nodes]]\nlabel = "a"\nssh_target = "a"\nvllm_url = "http://a:8000"\n'
+    )
+    path = _write(tmp_path, text)
+    cfg.configure(path)
+    cfg.set_model_color("m1", None)
+    cfg.save_model_color(path, "m1", None)
+    assert path.read_text() == text
+
+
+def test_save_model_color_refuses_split_entries(tmp_path: Path):
+    import config as cfg
+
+    text = (
+        '[app]\ntheme = "tokyo-night"\n\n'
+        '[[nodes]]\nlabel = "a"\nssh_target = "a"\nvllm_url = "http://a:8000"\n\n'
+        '[[models]]\nname = "m1"\ncolor = "violet"\n\n'
+        '[[switches]]\nlabel = "s"\nurl = "http://s:443"\nuser = "u"\n\n'
+        '[[models]]\nname = "m2"\ncolor = "amber"\n'
+    )
+    path = _write(tmp_path, text)
+    cfg.configure(path)
+    with pytest.raises(ConfigError, match="cannot be edited in place"):
+        cfg.save_model_color(path, "m1", "teal")
+    assert path.read_text() == text
+
+
+def test_save_model_color_refuses_appending_to_inline_models_array(tmp_path: Path):
+    """A loadable ``models = [{...}]`` inline array cannot take an appended
+    table (it would render invalid TOML); refuse with hand-edit guidance and
+    leave the file byte-for-byte intact. Replacing an existing entry works."""
+    import config as cfg
+
+    text = (
+        'models = [{name = "m1", color = "violet"}]\n'
+        '[app]\ntheme = "tokyo-night"\n\n'
+        '[[nodes]]\nlabel = "a"\nssh_target = "a"\nvllm_url = "http://a:8000"\n'
+    )
+    path = _write(tmp_path, text)
+    cfg.configure(path)
+    with pytest.raises(ConfigError, match="inline models"):
+        cfg.save_model_color(path, "m2", "blue")
+    assert path.read_text() == text
+    # replacing the existing entry in the inline array still works
+    cfg.save_model_color(path, "m1", "teal")
+    assert 'color = "#2bb5a8"' in path.read_text()
+
+
+@pytest.mark.parametrize("mode", [0o600, 0o640])
+def test_save_model_color_preserves_file_mode(tmp_path: Path, mode: int):
+    import stat
+
+    import config as cfg
+
+    text = (
+        '[app]\ntheme = "tokyo-night"\n\n'
+        '[[nodes]]\nlabel = "a"\nssh_target = "a"\nvllm_url = "http://a:8000"\n'
+    )
+    path = _write(tmp_path, text)
+    os.chmod(path, mode)
+    cfg.configure(path)
+    cfg.set_model_color("m1", "violet")
+    cfg.save_model_color(path, "m1", "violet")
+    assert stat.S_IMODE(path.stat().st_mode) == mode
+    assert [p.name for p in tmp_path.iterdir()] == ["config.toml"]
+
+
+def test_set_model_color_updates_settings_in_memory(tmp_path: Path):
+    import config as cfg
+
+    text = (
+        '[app]\ntheme = "tokyo-night"\n\n'
+        '[[nodes]]\nlabel = "a"\nssh_target = "a"\nvllm_url = "http://a:8000"\n'
+    )
+    path = _write(tmp_path, text)
+    cfg.configure(path)
+    cfg.set_model_color("m1", "violet")
+    assert cfg.get_settings().models[0].color == "#8a7cff"
+    cfg.set_model_color("m1", None)
+    assert cfg.get_settings().models == ()
+
+
+def test_save_model_color_appends_second_entry_to_existing_models(tmp_path: Path):
+    import config as cfg
+
+    text = (
+        '[app]\ntheme = "tokyo-night"\n\n'
+        '[[nodes]]\nlabel = "a"\nssh_target = "a"\nvllm_url = "http://a:8000"\n\n'
+        '[[models]]\nname = "m1"\ncolor = "violet"\n'
+    )
+    path = _write(tmp_path, text)
+    cfg.configure(path)
+    cfg.set_model_color("m2", "blue")
+    cfg.save_model_color(path, "m2", "blue")
+    saved = path.read_text()
+    assert 'name = "m1"' in saved
+    assert 'name = "m2"' in saved
+    assert 'color = "#4aa3ff"' in saved
+    models = cfg.load_config(path).models
+    assert [m.name for m in models] == ["m1", "m2"]

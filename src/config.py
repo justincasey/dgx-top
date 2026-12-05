@@ -13,7 +13,7 @@ from urllib.parse import urlparse
 
 import tomlkit
 
-from themes import DEFAULT_THEME, theme_names
+from themes import DEFAULT_THEME, normalize_model_color, theme_names
 
 try:
     import tomllib
@@ -63,6 +63,24 @@ class SwitchConfig:
     ports: tuple[tuple[str, str], ...] = ()
     """(interface, label) pairs in display order. Empty: every running
     ethernet port, labelled with a derived short name."""
+
+
+@dataclass(frozen=True)
+class ModelConfig:
+    """A served model with a locked hue (``[[models]]``).
+
+    The name matches the short model name the collector derives
+    (``collector._short_model_name``); the color is a normalized ``#rrggbb``
+    hex (named entries resolve to their SERIES_HUES hex at load time).
+    ``color`` is ``None`` only when the entry declares none — the model
+    auto-assigns as today."""
+
+    name: str
+    color: str | None = None
+
+
+MAX_MODELS = 32
+"""Largest number of [[models]] entries: one per live model with headroom."""
 
 
 ENGINES = {"vllm", "sglang", "tensorfold", "rexl"}
@@ -128,6 +146,7 @@ class Settings:
     # Physical memory per node (GiB); the part MemTotal does not show is "reserved".
     phys_gib: int = 128
     switches: tuple[SwitchConfig, ...] = ()
+    models: tuple[ModelConfig, ...] = ()
 
 
 def _parse_theme(app: dict, override: str | None) -> str:
@@ -295,6 +314,38 @@ def _parse_switch(raw: object, number: int) -> SwitchConfig:
     return SwitchConfig(label, url, user, password_env, kind.strip().lower(), ca_file, tuple(ports))
 
 
+def _parse_models(raw: object) -> tuple[ModelConfig, ...]:
+    """Validate the ``[[models]]`` array. Each entry must name a model; the
+    color is optional (absent = auto-assign). Names are unique
+    case-insensitively; colors normalize to lowercase ``#rrggbb`` hexes."""
+    if not isinstance(raw, list):
+        raise ConfigError("models must be an array of [[models]] tables")
+    if len(raw) > MAX_MODELS:
+        raise ConfigError(f"configuration supports up to {MAX_MODELS} [[models]] entries")
+    models: list[ModelConfig] = []
+    seen: set[str] = set()
+    for index, entry in enumerate(raw, 1):
+        where = f"models[{index}]"
+        if not isinstance(entry, dict):
+            raise ConfigError(f"{where} must be a TOML table")
+        name = entry.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise ConfigError(f"{where}.name must be a non-empty string")
+        name = name.strip()
+        key = name.casefold()
+        if key in seen:
+            raise ConfigError(f"models[{index}].name must be unique ({name!r} is already listed)")
+        seen.add(key)
+        color = entry.get("color")
+        if color is not None:
+            try:
+                color = normalize_model_color(color)
+            except ValueError as exc:
+                raise ConfigError(f"{where}.color must be a named color or a #rrggbb hex: {exc}")
+        models.append(ModelConfig(name, color))
+    return tuple(models)
+
+
 def _synthetic_nodes(n: int) -> tuple[NodeConfig, ...]:
     """Build ``n`` offline-equivalent NodeConfigs for simulation mode."""
     return tuple(
@@ -372,7 +423,9 @@ def load_config(
         if not isinstance(simulate, int) or simulate < 1 or simulate > MAX_NODES:
             raise ConfigError(f"simulate must be an integer from 1 to {MAX_NODES}")
         app_settings = _parse_app(raw, theme)
-        return Settings(_synthetic_nodes(simulate), *app_settings)
+        return Settings(
+            _synthetic_nodes(simulate), *app_settings, models=_parse_models(raw.get("models", []))
+        )
 
     if not config_path.is_file():
         raise ConfigError(
@@ -399,8 +452,13 @@ def load_config(
     if len({sw.label.casefold() for sw in switches} | set(labels)) != len(labels) + len(switches):
         raise ConfigError("switch labels must be unique and differ from node labels")
 
+    raw_models = raw.get("models", [])
+    if not isinstance(raw_models, list):
+        raise ConfigError("models must be an array of [[models]] tables")
+    models = _parse_models(raw_models)
+
     app_settings = _parse_app(raw, theme)
-    return Settings(nodes, *app_settings, switches=switches)
+    return Settings(nodes, *app_settings, switches=switches, models=models)
 
 
 def effective_config_path(path: str | Path | None = None) -> Path:
@@ -482,6 +540,156 @@ def set_node_endpoint(unit_id: int, url: str, engine: str | None) -> NodeConfig:
     SPARK_UNITS[unit_id]["vllm_url"] = node.vllm_url
     SPARK_UNITS[unit_id]["engine"] = node.engine
     return node
+
+
+def set_model_color(name: str, color: str | None) -> ModelConfig:
+    """Update the in-memory settings for one model's locked color.
+
+    ``color`` is a named color or a ``#rrggbb`` hex, or None (clear). The entry
+    is created when ``color`` is given and absent, replaced when present, and
+    removed when ``color`` is None. ``Settings`` is rebuilt with the same other fields."""
+    global _SETTINGS
+    settings = get_settings()
+    key = name.strip().casefold()
+    models = list(settings.models)
+    old = next((m for m in models if m.name.casefold() == key), None)
+    if color is None:
+        models = [m for m in models if m.name.casefold() != key]
+    else:
+        normalized = normalize_model_color(color)
+        if old is None:
+            models.append(ModelConfig(name.strip(), normalized))
+        else:
+            models = [
+                ModelConfig(m.name, normalized) if m.name.casefold() == key else m for m in models
+            ]
+    _SETTINGS = replace(settings, models=tuple(models))
+    return ModelConfig(name.strip(), normalize_model_color(color) if color else None)
+
+
+def save_model_color(path: str | Path, name: str, color: str | None) -> None:
+    """Write one model's locked color into the configuration file.
+
+    Edits the ``[[models]]`` entry for ``name`` in place with tomlkit, so
+    comments and every other key survive; a file tomlkit cannot reproduce
+    byte for byte (``[[models]]`` split by another table) is refused instead.
+    ``color`` is a named color or a ``#rrggbb`` hex, or None: None removes the
+    entry entirely (a name-only entry is the auto-assign state, not a thing
+    this app writes), a color creates the entry or replaces its ``color`` key.
+    The entry's name must equal ``name`` (case-insensitively) — a file edited
+    since it was loaded is refused rather than written to the wrong model.
+    The edited text must load through ``load_config`` before it replaces the
+    original, which happens atomically (sibling temp file, ``os.replace``)
+    with the original permission bits. Every refusal raises ``ConfigError``
+    and leaves the file byte-for-byte unchanged."""
+    target = Path(path).expanduser().resolve()
+    name = name.strip()
+    key = name.casefold()
+    if color is not None:
+        try:
+            color = normalize_model_color(color)
+        except ValueError as exc:
+            raise ConfigError(
+                f"models[{name!r}].color must be a named color or a #rrggbb hex: {exc}"
+            )
+    try:
+        original = target.read_text(encoding="utf-8")
+        mode = stat.S_IMODE(target.stat().st_mode)
+    except (OSError, UnicodeError) as exc:
+        reason = exc.strerror if isinstance(exc, OSError) and exc.strerror else exc
+        raise ConfigError(f"cannot read {target}: {reason}") from exc
+    try:
+        doc = tomlkit.parse(original)
+    except Exception as exc:
+        raise ConfigError(f"invalid TOML in {target}: {exc}") from exc
+    if doc.as_string() != original:
+        # tomlkit regroups an array of tables split by another table
+        # ([[models]] … [app] … [[models]]); writing it back would move
+        # whole sections and re-attach their comments. Refuse rather than
+        # reformat.
+        raise ConfigError(
+            f"{target} cannot be edited in place (tables or comments would move, "
+            f"e.g. [[models]] entries split by another table); set models[{name!r}] by hand"
+        )
+    models = doc.get("models")
+    if color is None:
+        # Clearing a model with no entry is a no-op: the file is already
+        # correct, and the in-memory settings still change.
+        if models is None:
+            return
+        if not isinstance(models, list):
+            raise ConfigError(f"{target} has no [[models]] entries")
+        for index, entry in enumerate(list(models)):
+            if (
+                isinstance(entry, dict)
+                and isinstance(entry.get("name"), str)
+                and str(entry.get("name")).strip().casefold() == key
+            ):
+                del models[index]
+                if len(models) == 0:
+                    del doc["models"]
+                break
+        else:
+            return
+    else:
+        if models is None:
+            models = tomlkit.aot()
+            doc["models"] = models
+        if not isinstance(models, list):
+            raise ConfigError(f"{target} has no [[models]] entries")
+        entry = None
+        for existing in models:
+            if (
+                isinstance(existing, dict)
+                and isinstance(existing.get("name"), str)
+                and str(existing.get("name")).strip().casefold() == key
+            ):
+                entry = existing
+                break
+        if entry is None:
+            if not isinstance(models, tomlkit.items.AoT):
+                # `models = [...]` is an inline array: appending a table
+                # renders invalid TOML, so refuse with the same hand-edit
+                # guidance as the split-table case instead of blaming the
+                # temp file. Replacing/clearing an existing entry is fine.
+                raise ConfigError(
+                    f"{target} uses an inline models = [...] array, not [[models]] "
+                    f"tables; add models[{name!r}] by hand"
+                )
+            entry = tomlkit.table()
+            entry["name"] = tomlkit.string(name)
+            models.append(entry)
+        entry["color"] = tomlkit.string(color)
+    try:
+        fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
+    except OSError as exc:
+        raise ConfigError(f"cannot write {target.parent}: {exc.strerror or exc}") from exc
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(tomlkit.dumps(doc))
+            handle.flush()
+            os.fchmod(handle.fileno(), mode)
+            os.fsync(handle.fileno())
+        # Re-validate what this edit can break. The theme rides as an
+        # override: a session started with --theme may run on a file whose
+        # own theme name is not valid, and that is no reason to refuse.
+        saved = load_config(tmp, theme=DEFAULT_THEME)
+        if color is None:
+            if any(m.name.casefold() == key for m in saved.models):
+                raise ConfigError(f"edited [[models]] did not drop {name!r}")
+        else:
+            saved_entry = next((m for m in saved.models if m.name.casefold() == key), None)
+            if saved_entry is None or saved_entry.color != color:
+                raise ConfigError(f"edited [[models]] did not read back as {name!r} at {color}")
+        os.replace(tmp, target)
+    except ConfigError:
+        tmp.unlink(missing_ok=True)
+        raise
+    except Exception as exc:
+        tmp.unlink(missing_ok=True)
+        reason = exc.strerror if isinstance(exc, OSError) and exc.strerror else exc
+        raise ConfigError(f"cannot write {target}: {reason}") from exc
 
 
 def save_node_endpoint(

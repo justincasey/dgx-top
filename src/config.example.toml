@@ -74,3 +74,18 @@ worker = true
 # [switches.ports]
 # "qsfp56-dd-1-1" = "spark-1"
 # "qsfp56-dd-2-1" = "spark-2"
+
+# Per-model hue locks for the SERVING pane (optional, up to 32). Each entry
+# names a served model (the short name the endpoint reports, matched
+# case-insensitively) and pins its chart line, title legend, per-model
+# requests/ttft rows to one color. The color is either a name from the named set —
+# violet, magenta, cyan, green, amber, blue, rose, teal — or a raw #rrggbb
+# hex (normalized to lowercase). A locked model consumes no auto-assigned
+# slot and the auto ramp skips the locked hexes. Omit color (or the entry)
+# to leave the model on the auto ramp.
+# [[models]]
+# name = "Qwen3.6-27B-Instruct"
+# color = "amber"
+# [[models]]
+# name = "Gemma-4-26B"
+# color = "#E8A83B"

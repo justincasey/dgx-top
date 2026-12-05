@@ -16,6 +16,7 @@ the dashboard's dynamically rendered Text styles use.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 from textual.color import Color
@@ -279,14 +280,65 @@ SERIES_HUES: tuple[str, ...] = (
     "#F0709A",  # rose
     "#2BB5A8",  # teal
 )
-"""Truecolor identity ramp for served-model series (chart lines, gen/req/ttft
-rows, inline sparks, title legend). Deliberately NOT the semantic palette
+"""Truecolor identity ramp for served-model series (chart lines, per-model
+requests/ttft rows, title legend). Deliberately NOT the semantic palette
 roles: ok/warn stay reserved for state escalation, and the 6-role rotation
 could not give 7+ models distinct hues. Eight maximally-distinct
 mid-luminance hexes, cycled by series index."""
 
 _LIGHT_ANCHOR = "#14161F"
 """Dark anchor the series hues darken toward on light-background palettes."""
+
+MODEL_COLORS: dict[str, str] = {
+    # name: hex — the readable names the picker cycles through and the
+    # config file accepts. Each entry is one of SERIES_HUES; the raw hexes
+    # stay available as free-form `color = "#rrggbb"` in the file.
+    "violet": "#8A7CFF",
+    "magenta": "#F06AC0",
+    "cyan": "#4FD0E8",
+    "green": "#3FD07F",
+    "amber": "#E8A83B",
+    "blue": "#4AA3FF",
+    "rose": "#F0709A",
+    "teal": "#2BB5A8",
+}
+"""Named colors a locked model may take. Names are case-insensitive; each
+value is the SERIES_HUES hex (uppercase here; `normalize_model_color`
+lowercases it)."""
+
+_MODEL_COLOR_NAMES = {name: hex.lower() for name, hex in MODEL_COLORS.items()}
+_HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+
+def normalize_model_color(value: object) -> str:
+    """Resolve a locked model color to a canonical lowercase `#rrggbb` hex.
+
+    Accepts a named entry (``violet``, ...) or a raw ``#rrggbb`` hex. Raises
+    ``ValueError`` on anything else. The caller (config validation) turns this
+    into a ``ConfigError``.
+    """
+    if not isinstance(value, str):
+        raise ValueError("color must be a string")
+    name = value.strip().lower()
+    if name in _MODEL_COLOR_NAMES:
+        return _MODEL_COLOR_NAMES[name]
+    if _HEX_RE.fullmatch(value.strip()):
+        return value.strip().lower()
+    raise ValueError("unknown model color name or malformed hex")
+
+
+def model_color(value: str, pal: Palette) -> str:
+    """Identity hue of a locked model: named entry or raw hex (whatever
+    `normalize_model_color` accepts), resolved the same way as `series_hue`
+    (quiet collapses to foreground, light backgrounds darken toward the
+    anchor)."""
+    hue = normalize_model_color(value)
+    if pal.quiet:
+        return pal.fg
+    red, green, blue = Color.parse(pal.bg).rgb[:3]
+    if 0.2126 * red + 0.7152 * green + 0.0722 * blue > 127.5:
+        return Color.parse(hue).blend(Color.parse(_LIGHT_ANCHOR), 0.32).hex
+    return hue
 
 
 def series_hue(index: int, pal: Palette) -> str:
@@ -296,7 +348,7 @@ def series_hue(index: int, pal: Palette) -> str:
     identity roles (colour-as-identity is opt-out app-wide); light
     backgrounds get a contrast darkening so a mid-luminance hue never
     dissolves into the canvas."""
-    hue = SERIES_HUES[index % len(SERIES_HUES)]
+    hue = SERIES_HUES[index % len(SERIES_HUES)].lower()
     if pal.quiet:
         return pal.fg
     red, green, blue = Color.parse(pal.bg).rgb[:3]
