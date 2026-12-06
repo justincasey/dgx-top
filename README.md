@@ -1,7 +1,7 @@
 # dgx-top
 
 <p align="center">
-  <img src="docs/media/dgx-top-hero-4node-4x3-v2.png" alt="dgx-top monitoring a four-node DGX Spark cluster and its MikroTik fabric switch, live" width="100%">
+  <img src="docs/media/dgx-top-hero.png" alt="dgx-top live on four DGX Sparks and their fabric switch: the SERVING pane charts 194 tok/s from DeepSeek-V4.1-Flash on vLLM beside four node cards and a fabric rail of four 200G links" width="100%">
 </p>
 
 [![CI](https://github.com/justincasey/dgx-top/actions/workflows/ci.yml/badge.svg)](https://github.com/justincasey/dgx-top/actions/workflows/ci.yml)
@@ -24,18 +24,18 @@
 - A per-node memory stack — weights / graphs / KV pool / other / free / reserved — built from the engine's own startup log
 - InfiniBand/RoCE link state and throughput (RX/TX rates and wire utilization) derived from sysfs without requiring `ibstat`
 
-**Up close, from a live four-Spark cluster** (REXL engine, all four nodes at 96% GPU):
+**Up close, from a live four-Spark cluster** (vLLM serving DeepSeek-V4.1-Flash across all four nodes, each GPU at 96%):
 
 <p align="center">
-  <img src="docs/media/dgx-top-detail-serving.png" alt="SERVING pane: 72 tok/s generated, 96% prefix-cache hit, KV pool at 4%, TTFT p50 2.1s and p95 23.5s" width="85%">
+  <img src="docs/media/dgx-top-detail-serving.png" alt="SERVING pane: 197 tok/s generated, 733 tok/s prompt, six requests running, 88% prefix-cache hit, TTFT p50 0.5s and p95 1.5s, over an oscilloscope chart of the last 40 polls rising 70 tok/s" width="90%">
 </p>
 
-The SERVING pane: per-token throughput, the prefix-cache hit rate, KV-pool fill,
-and TTFT p50/p95 — here with the tail past the `!!` alarm.
+The SERVING pane: generated and prompt token rates, KV-pool use, the request
+queue, the prefix-cache hit rate and TTFT p50/p95, over the oscilloscope chart of
+generation throughput and its Δ5 slope.
 
 <p align="center">
-  <img src="docs/media/dgx-top-detail-node.png" alt="Node card: GPU 96% at 67C, 110 GiB memory with the weights/graphs/KV breakdown, per-core CPU, RoCE throughput" width="55%">
-  <img src="docs/media/dgx-top-detail-switch.png" alt="Switch tile: CPU, memory, every temperature sensor, fans, and PSU state including a psu1 no-input alarm" width="55%">
+  <img src="docs/media/dgx-top-detail-node-switch.png" alt="Left: node card with GPU 96% at 63C, 107 GiB of memory split into weights, graphs, KV pool and other, per-core CPU and RoCE throughput. Right: switch tile with CPU, memory, every temperature sensor, fans and PSUs, including a psu1 no-input alarm" width="90%">
 </p>
 
 Left: a node card — GPU, memory with the weights/graphs/KV stack, per-core CPU, and RoCE.
@@ -305,13 +305,9 @@ past 8s and `!` past 2s, and the value is bold. `tokyo-night` is the default;
 
 No collected telemetry or endpoint response body is written to disk.
 
+## Layout
+
 The dashboard is fluid in both axes. Two **arrangements** are chosen by width:
-
-<p align="center">
-  <img src="docs/media/dgx-top-hero-2node-16x9-v2.png" alt="The same board on a two-node cluster: wider cards, same serving pane" width="90%">
-</p>
-
-The same board on a two-node cluster — the cards grow to fill the row instead of shrinking the serving pane.
 
 - **At/above 96 columns** the SERVING card tiles as the left column (56% of the
   width) and the **node cards sit beside it to the right** — a small cluster
@@ -319,6 +315,15 @@ The same board on a two-node cluster — the cards grow to fill the row instead 
   card grid inside the right column.
 - **Below 96 columns** a full-width **SERVING hero** sits on top and the node
   grid fills the rest.
+
+<p align="center">
+  <img src="docs/media/dgx-top-2node.png" alt="dgx-top watching two nodes in a 92-column terminal: the SERVING pane spans the top and the two node cards share the row beneath it" width="70%">
+</p>
+
+The narrow arrangement at 92×40 with two nodes configured: SERVING spans the full
+width and the two cards split the row beneath it. The image at the top of this
+page is the wide one — SERVING left, the node cards stacked beside it and the
+switch in the fabric rail.
 
 The node grid's column count and per-tile grammar are chosen so the cluster
 always keeps the most detail it can carry:
