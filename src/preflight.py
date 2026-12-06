@@ -23,6 +23,7 @@ class CheckResult:
     ok: bool
     detail: str
     warning: bool = False  # passes, but deserves a look (printed WARN)
+    skipped: bool = False  # does not apply to this node (printed SKIP)
 
 
 async def _check_ssh(node: NodeConfig) -> CheckResult:
@@ -78,8 +79,12 @@ async def _check_engine(node: NodeConfig) -> CheckResult:
     such a node through the same route, so the check must not fail a node the
     dashboard reports on. A node declared as an engine without a load API
     (``engine = "vllm"``, ``engine = "tensorfold"``) skips the fallback,
-    exactly as the collector's poll does.
+    exactly as the collector's poll does. A node with no engine endpoint
+    (``vllm_url is None``) is hardware-only by configuration: there is nothing
+    to check, so the result is skipped rather than failed.
     """
+    if node.vllm_url is None:
+        return CheckResult(node.label, "engine", True, "no endpoint configured", skipped=True)
     try:
         async with httpx.AsyncClient(timeout=10) as client:
             text = (await _read_capped(client, f"{node.vllm_url}/metrics")).decode(
@@ -156,7 +161,15 @@ async def run_preflight(settings: Settings) -> int:
     results = [result for pair in grouped for result in pair]
     results += [result for group in switch_groups for result in group]
     for result in results:
-        marker = "WARN" if result.warning else "PASS" if result.ok else "FAIL"
+        marker = (
+            "SKIP"
+            if result.skipped
+            else "WARN"
+            if result.warning
+            else "PASS"
+            if result.ok
+            else "FAIL"
+        )
         print(f"[{marker}] {result.node} {result.check}: {result.detail}")
     failures = sum(not result.ok for result in results)
     if failures:

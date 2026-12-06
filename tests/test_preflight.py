@@ -40,6 +40,45 @@ async def test_preflight_returns_zero_when_all_checks_pass(capsys):
     assert "Preflight passed" in capsys.readouterr().out
 
 
+@pytest.mark.asyncio
+async def test_endpoint_less_node_skips_the_engine_check_without_http():
+    node = NodeConfig("worker", "worker", None, worker=True)
+    with patch("preflight.httpx.AsyncClient") as client:
+        result = await _check_engine(node)
+
+    assert result.ok and result.skipped
+    assert result.detail == "no endpoint configured"
+    client.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_preflight_prints_skip_and_exits_zero_for_a_hardware_only_node(capsys):
+    node = NodeConfig("worker", "worker", None, worker=True)
+    ssh = AsyncMock(return_value=CheckResult("worker", "ssh", True, "ready"))
+    with patch("preflight._check_ssh", ssh):
+        status = await run_preflight(Settings((node,)))
+
+    assert status == 0
+    output = capsys.readouterr().out
+    assert "[PASS] worker ssh" in output
+    assert "[SKIP] worker engine: no endpoint configured" in output
+    assert "Preflight passed" in output
+
+
+@pytest.mark.asyncio
+async def test_configured_dead_url_still_fails_preflight():
+    node = NodeConfig("worker", "worker", "http://127.0.0.1:1", worker=True)
+    ssh = AsyncMock(return_value=CheckResult("worker", "ssh", True, "ready"))
+    with patch(
+        "preflight.httpx.AsyncClient", _Client(_Resp(status_error=httpx.ConnectError("refused")))
+    ):
+        with patch("preflight.fetch_engine_load", AsyncMock(return_value=None)):
+            with patch("preflight._check_ssh", ssh):
+                status = await run_preflight(Settings((node,)))
+
+    assert status == 1
+
+
 class _Resp:
     def __init__(self, text: str = "", status_error: Exception | None = None):
         self.text = text

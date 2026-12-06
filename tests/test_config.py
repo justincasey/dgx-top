@@ -47,18 +47,52 @@ def test_missing_config_has_actionable_error(tmp_path: Path):
         load_config(tmp_path / "missing.toml")
 
 
-@pytest.mark.parametrize(
-    "replacement, message",
-    [
-        ('ssh_target = "spark-primary"', "ssh_target"),
-        ('vllm_url = "http://spark-primary.example.com:8000/"', "vllm_url"),
-    ],
-)
-def test_required_node_fields_are_validated(tmp_path: Path, replacement: str, message: str):
-    text = VALID_CONFIG.replace(replacement, "")
+def test_required_node_fields_are_validated(tmp_path: Path):
+    text = VALID_CONFIG.replace('ssh_target = "spark-primary"', "")
 
-    with pytest.raises(ConfigError, match=message):
+    with pytest.raises(ConfigError, match="ssh_target"):
         load_config(_write(tmp_path, text))
+
+
+def test_node_without_vllm_url_is_hardware_only(tmp_path: Path):
+    text = VALID_CONFIG.replace(
+        'vllm_url = "http://spark-primary.example.com:8000/"\n', ""
+    ).replace("worker = false", "worker = true")
+
+    settings = load_config(_write(tmp_path, text))
+
+    assert settings.nodes[0].vllm_url is None
+    assert settings.nodes[0].worker is True
+
+
+@pytest.mark.parametrize("url", ['""', '"   "'])
+def test_present_but_empty_vllm_url_is_rejected(tmp_path: Path, url: str):
+    text = VALID_CONFIG.replace(
+        'vllm_url = "http://spark-primary.example.com:8000/"', f"vllm_url = {url}"
+    )
+
+    with pytest.raises(ConfigError, match="vllm_url"):
+        load_config(_write(tmp_path, text))
+
+
+def test_engine_without_vllm_url_is_rejected(tmp_path: Path):
+    text = VALID_CONFIG.replace(
+        'vllm_url = "http://spark-primary.example.com:8000/"\n', ""
+    ).replace("worker = false", 'worker = true\nengine = "vllm"')
+
+    with pytest.raises(ConfigError, match="engine requires vllm_url"):
+        load_config(_write(tmp_path, text))
+
+
+def test_explicit_log_without_vllm_url_is_allowed(tmp_path: Path):
+    text = VALID_CONFIG.replace(
+        'vllm_url = "http://spark-primary.example.com:8000/"\n', ""
+    ).replace("worker = false", 'worker = true\nlog = "/var/log/engine.log"')
+
+    node = load_config(_write(tmp_path, text)).nodes[0]
+
+    assert node.vllm_url is None
+    assert node.log == "/var/log/engine.log"
 
 
 def _write_cluster(tmp_path: Path, n: int) -> Path:
@@ -87,6 +121,19 @@ def test_cluster_accepts_up_to_twelve_nodes(tmp_path: Path):
 def test_cluster_rejects_more_than_twelve_nodes(tmp_path: Path):
     with pytest.raises(ConfigError, match="supports up to 12"):
         load_config(_write_cluster(tmp_path, 13))
+
+
+def test_configure_stores_a_missing_url_as_none(tmp_path: Path):
+    text = VALID_CONFIG.replace(
+        'vllm_url = "http://spark-primary.example.com:8000/"\n', ""
+    ).replace("worker = false", "worker = true")
+    path = _write(tmp_path, text)
+
+    try:
+        config.configure(path)
+        assert config.SPARK_UNITS[1]["vllm_url"] is None
+    finally:
+        config.configure(_write(tmp_path))  # restore a normal in-memory cluster
 
 
 def test_simulate_builds_synthetic_nodes_without_config(tmp_path: Path):
@@ -360,6 +407,19 @@ def _scan_config(tmp_path: Path, mode: int = 0o600) -> Path:
     path.write_text(SCAN_CONFIG)
     path.chmod(mode)
     return path
+
+
+def test_save_adds_a_url_to_a_hardware_only_node(tmp_path: Path):
+    from config import save_node_endpoint
+
+    path = tmp_path / "config.toml"
+    path.write_text(SCAN_CONFIG.replace('vllm_url = "http://worker:8000"\n', ""))
+
+    save_node_endpoint(path, 2, "worker", "http://worker:30000", None)
+
+    worker = load_config(path).nodes[1]
+    assert worker.vllm_url == "http://worker:30000"
+    assert worker.worker is True
 
 
 def test_save_edits_one_node_and_keeps_comments_and_other_keys(tmp_path: Path):

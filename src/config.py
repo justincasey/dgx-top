@@ -29,7 +29,11 @@ class ConfigError(ValueError):
 class NodeConfig:
     label: str
     ssh_target: str
-    vllm_url: str
+    vllm_url: str | None
+    """Engine base URL, or ``None`` for a hardware-only node (typically a
+    tensor-parallel worker rank that serves no HTTP). A hardware-only node is
+    still polled over SSH for GPU/CPU/network telemetry; it just has no engine
+    metrics, model name, port-based log discovery, or engine preflight check."""
     worker: bool = False
     engine: str | None = None
     """Expected inference engine (``"vllm"``, ``"sglang"``, ``"tensorfold"``
@@ -203,13 +207,17 @@ def _parse_node(raw: object, node_number: int) -> NodeConfig:
     # "-oProxyCommand=..." would run locally. Reject it at load time.
     if ssh_target.startswith("-"):
         raise ConfigError(f"nodes[{node_number}].ssh_target must not start with '-'")
-    vllm_url = _require_text(raw, "vllm_url", node_number).rstrip("/")
-    parsed = urlparse(vllm_url)
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-        raise ConfigError(f"nodes[{node_number}].vllm_url must be an http(s) base URL")
     worker = raw.get("worker", False)
     if not isinstance(worker, bool):
         raise ConfigError(f"nodes[{node_number}].worker must be true or false")
+    raw_url = raw.get("vllm_url")
+    if raw_url is None:
+        vllm_url: str | None = None
+    else:
+        vllm_url = _require_text(raw, "vllm_url", node_number).rstrip("/")
+        parsed = urlparse(vllm_url)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise ConfigError(f"nodes[{node_number}].vllm_url must be an http(s) base URL")
     engine = raw.get("engine")
     if engine is not None:
         if not isinstance(engine, str) or engine.strip().lower() not in ENGINES:
@@ -217,6 +225,8 @@ def _parse_node(raw: object, node_number: int) -> NodeConfig:
                 f"nodes[{node_number}].engine must be one of: " + ", ".join(sorted(ENGINES))
             )
         engine = engine.strip().lower()
+        if vllm_url is None:
+            raise ConfigError(f"nodes[{node_number}].engine requires vllm_url")
     log = raw.get("log")
     if log is not None:
         message = (

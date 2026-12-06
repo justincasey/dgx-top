@@ -257,7 +257,7 @@ async def node_host(node: NodeConfig) -> str:
     """Host this machine reaches the node at: the configured URL's host,
     else (a tunnelled ``localhost`` URL names no node) ``ssh -G``'s, else
     the configured host as written."""
-    host = urlparse(node.vllm_url).hostname or ""
+    host = urlparse(node.vllm_url or "").hostname or ""
     if host and not _is_local_host(host):
         return host
     return await _ssh_hostname(node.ssh_target) or host
@@ -295,7 +295,7 @@ async def probe(client: httpx.AsyncClient, base_url: str) -> Optional[tuple[str,
 
 
 def _status(node: NodeConfig, host: str, port: int) -> str:
-    configured = urlparse(node.vllm_url)
+    configured = urlparse(node.vllm_url or "")
     try:
         configured_port = configured.port or (443 if configured.scheme == "https" else 80)
     except ValueError:
@@ -321,7 +321,7 @@ async def scan_node(uid: int, node: NodeConfig, all_ports: bool = False) -> Node
     if not remote:
         return scan
     node_addr = await node_host(node)
-    scheme = urlparse(node.vllm_url).scheme or "http"
+    scheme = urlparse(node.vllm_url or "").scheme or "http"
     limit = asyncio.Semaphore(PROBE_CONCURRENCY)
 
     async def one(client: httpx.AsyncClient, listener: Listener) -> Optional[Endpoint]:
@@ -348,7 +348,7 @@ def simulated_scan(uid: int, node: NodeConfig) -> NodeScan:
     the node's current URL like a real scan, so a switched node reads back
     as monitored on the next sweep."""
     scan = NodeScan(uid=uid, label=node.label, worker=node.worker)
-    host = urlparse(node.vllm_url).hostname or node.label
+    host = urlparse(node.vllm_url or "").hostname or node.label
     served = {
         1: [(8000, "vllm", "Qwen3.6-27B"), (8001, "sglang", "Gemma-4-26B")],
         2: [(30000, "sglang", "DeepSeek-V4-Flash")],

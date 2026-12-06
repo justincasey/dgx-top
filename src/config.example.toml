@@ -33,7 +33,10 @@ phys_gib = 128
 
 # ssh_target accepts either user@host or an alias from ~/.ssh/config.
 # vllm_url is the inference-engine base URL, accessed directly from the machine
-# running dgx-top.
+# running dgx-top. It is optional: omit it on a node that serves no HTTP
+# endpoint (typically a tensor-parallel worker rank). Such a node is still
+# monitored over SSH for hardware telemetry; it just has no engine metrics,
+# model name, port-based log discovery, or engine preflight check.
 # engine is optional: "vllm", "sglang", "tensorfold" or "rexl". Leave it out and
 # dgx-top detects the engine from the endpoint's own metrics. Declaring "vllm",
 # "tensorfold" or "rexl" skips SGLang's load-API probes.
@@ -51,7 +54,8 @@ worker = false
 [[nodes]]
 label = "spark-2"
 ssh_target = "spark@spark02.example.com"
-vllm_url = "http://spark02.example.com:8000"
+# A tensor-parallel worker rank may serve no HTTP endpoint. Omit vllm_url
+# in that case; set it only when this rank runs its own engine.
 worker = true
 
 # Network switches shown beside the nodes (optional, up to 4). Read-only:

@@ -56,7 +56,7 @@ including a real `psu1 no-input` alarm.
 - Passwordless SSH public-key authentication
 - `nvidia-smi`
 - Read access to `/proc` and `/sys`
-- A running inference server:
+- A running inference server on each node that serves HTTP:
   - vLLM exposing `/metrics`, or
   - SGLang started with `--enable-metrics` (exposes the `sglang:` series), or
     plain SGLang, whose load API `dgx-top` reads instead, or
@@ -65,6 +65,9 @@ including a real `psu1 no-input` alarm.
   - REXL exposing `/metrics` (its `rexl3_` series; it states the KV pool as
     raw used/capacity token gauges, so the fill percentage is derived from
     them rather than read from a usage fraction)
+
+A node that serves no HTTP endpoint (typically a tensor-parallel worker rank) omits
+`vllm_url`; it is monitored for hardware telemetry only and skips the engine check.
 
 `dgx-top` reads whichever engine is there. It identifies the engine family from
 the metric names in `/metrics`; a server without `--enable-metrics` is detected
@@ -159,18 +162,18 @@ worker = false
 [[nodes]]
 label = "spark-2"
 ssh_target = "spark-worker"
-vllm_url = "http://spark02.example.com:8000"
 worker = true
+# no vllm_url: a tensor-parallel worker rank serves no HTTP endpoint
 ```
 
 | Setting          | Meaning                                                                     |
 | ---------------- | --------------------------------------------------------------------------- |
 | `label`          | Short unique name shown in the dashboard                                    |
 | `ssh_target`     | Any target accepted by `ssh`, such as `user@host` or an SSH alias; it must not start with `-` (that would be read as an `ssh` option) |
-| `vllm_url`       | Inference-engine base URL reachable from the control machine; do not include `/metrics` |
-| `worker`         | Marks a worker node in a tensor-parallel deployment                         |
-| `engine`         | Optional `"vllm"`, `"sglang"` or `"tensorfold"`. Absent: inferred from the endpoint's own metrics (authoritative). Set to `"vllm"` or `"tensorfold"` to skip SGLang's load-API probes entirely |
-| `log`            | Optional engine startup log read over SSH for the memory plan (weights / graphs / KV). Absent: the log of the process listening on `vllm_url`'s port. `"off"` never reads one; `"docker:<container>"` reads `docker logs`; an absolute path reads that file on the node |
+| `vllm_url`       | Inference-engine base URL reachable from the control machine; do not include `/metrics`. Optional: omit it on a node that serves no HTTP endpoint (typically a TP worker); the node is then hardware-only and its engine check is skipped |
+| `worker`         | Marks a worker node in a tensor-parallel deployment. A display role, not a statement that the node has no engine: omit `vllm_url` to make it hardware-only |
+| `engine`         | Optional `"vllm"`, `"sglang"` or `"tensorfold"`; requires `vllm_url`. Absent: inferred from the endpoint's own metrics (authoritative). Set to `"vllm"` or `"tensorfold"` to skip SGLang's load-API probes entirely |
+| `log`            | Optional engine startup log read over SSH for the memory plan (weights / graphs / KV). Absent: the log of the process listening on `vllm_url`'s port when a URL is configured; without a URL nothing is read. `"off"` never reads one; `"docker:<container>"` reads `docker logs`; an absolute path reads that file on the node |
 | `poll_interval`  | Initial polling interval in seconds, from 1 to 60                           |
 | `history_length` | Number of samples retained in memory, from 10 to 1000                       |
 | `theme`          | Color theme name; see [Themes](#themes)                                    |
@@ -297,7 +300,7 @@ past 8s and `!` past 2s, and the value is bold. `tokyo-night` is the default;
 
 1. The SSH target accepts key-based, non-interactive authentication.
 2. `nvidia-smi` is available and `/proc/stat` is readable.
-3. The configured engine's `/metrics` endpoint (or its SGLang load API) is reachable and carries engine metrics.
+3. The configured engine's `/metrics` endpoint (or its SGLang load API) is reachable and carries engine metrics. A node with no `vllm_url` prints `[SKIP] <label> engine: no endpoint configured`; a skip is not a failure and does not change the exit status.
 4. For each switch: its password environment variable is set and `GET /rest/system/identity` answers with a non-empty `name` (the check does not compare it to the configured label). A plain `http` url passes with a `[WARN]`: the password crosses the network in cleartext.
 
 No collected telemetry or endpoint response body is written to disk.
@@ -456,15 +459,16 @@ How the sweep works:
   `/metrics` identifies the engine; a server without metrics is recognised by
   SGLang's load API; `/v1/models` names the model. Anything else is ignored.
 - A wildcard listener is probed at the host in the node's `vllm_url` (or, if
-  that URL is `localhost`, the host `ssh -G` resolves for the node's
-  `ssh_target`). A port bound only to loopback (`127.0.0.1`, `::1`) cannot be
+  the node has no URL or that URL is `localhost`, the host `ssh -G` resolves
+  for the node's `ssh_target`). A port bound only to loopback (`127.0.0.1`, `::1`) cannot be
   reached from here; it is skipped and not listed.
 - The sweep runs once per `s` press or `discover` run; nothing scans in the
   background. Under `--simulate`, the scan shows made-up endpoints and a
   switch is never saved.
 
-Each tile still monitors one endpoint per node; when a node serves several,
-the scan lists them all and you choose which one the tile follows. The
+Each tile monitors at most one endpoint per node; a node with no `vllm_url`
+monitors none (hardware only). When a node serves several, the scan lists them
+all and you choose which one the tile follows. The
 `monitored` tag is a literal host-and-port match against the node's
 `vllm_url`: a node whose config names a different host than the address the
 engine binds (an IP where the config says a hostname, say) lists its own live
