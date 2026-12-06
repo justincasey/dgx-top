@@ -1204,6 +1204,60 @@ def _load_only(unit, running: int = 2, waiting: int = 1):
     return unit
 
 
+async def test_hardware_only_node_tile_host_falls_back_to_the_label(tmp_path, monkeypatch):
+    import app as app_module
+    from app import DGXTop, NodeBox
+
+    async def no_model_names():
+        return None
+
+    monkeypatch.setattr(app_module, "_init_model_names", no_model_names)
+
+    path = tmp_path / "config.toml"
+    path.write_text(
+        "[app]\npoll_interval = 5\nhistory_length = 25\n"
+        '[[nodes]]\nlabel = "head"\nssh_target = "head"\n'
+        'vllm_url = "http://192.0.2.10:8000"\n'
+        '[[nodes]]\nlabel = "worker"\nssh_target = "worker"\nworker = true\n'
+    )
+    configure(path)
+    _stub(monkeypatch, units=[_unit("head"), _unit("worker", worker=True, hosted=False)])
+    app = DGXTop()
+    async with app.run_test(size=(132, 40)) as pilot:
+        await pilot.pause()
+        await pilot.pause()
+        assert app.query_one("#node-1", NodeBox)._host() == "worker"
+
+
+async def test_cluster_history_counts_a_shared_endpoint_once(tmp_path, monkeypatch):
+    import app as app_module
+    from app import DGXTop
+
+    async def no_model_names():
+        return None
+
+    monkeypatch.setattr(app_module, "_init_model_names", no_model_names)
+    _config(tmp_path / "config.toml")
+    configure(tmp_path / "config.toml")
+    head = _unit("head")
+    worker = _unit("worker", worker=True)
+    for unit in (head, worker):
+        unit.engine_endpoint = "http://192.0.2.10:8000"
+        unit.throughput_tok_s = 100.0
+        unit.prompt_throughput_tok_s = 400.0
+    _stub(monkeypatch, units=[head, worker])
+    app = DGXTop()
+    async with app.run_test(size=(160, 48)) as pilot:
+        await pilot.pause()
+        await pilot.pause()
+        app.history["throughput"].clear()
+        app.history["prompt-throughput"].clear()
+        app._update_ui()
+
+        assert list(app.history["throughput"]) == [100.0]
+        assert list(app.history["prompt-throughput"]) == [400.0]
+
+
 async def test_load_only_cluster_paints_no_rate_and_keeps_no_series(tmp_path: Path, monkeypatch):
     """AC3/AC4/AC5: SGLang without ``--enable-metrics`` states no token
     counter, so the 0 it leaves on every rate field is an absent measurement,

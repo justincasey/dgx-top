@@ -79,6 +79,12 @@ async def _read_capped(client: httpx.AsyncClient, url: str) -> bytes:
         return bytes(body)
 
 
+def _unit_engine_url(unit_id: int) -> str:
+    """The configured engine base URL for a unit, or ``""`` when hardware-only."""
+    value = SPARK_UNITS[unit_id].get("vllm_url")
+    return value if isinstance(value, str) else ""
+
+
 async def _fetch_model_name(client: httpx.AsyncClient, engine_url: str) -> str:
     """Short name of the first model ``/v1/models`` serves, or ``""``.
 
@@ -97,7 +103,10 @@ async def _store_model_name(client: httpx.AsyncClient, unit_id: int, epoch: int)
     """Fetch the unit's model name and keep it only while ``epoch`` is still
     the unit's endpoint generation: a switch that lands during the fetch owns
     the name now. True when a name was stored."""
-    name = await _fetch_model_name(client, str(SPARK_UNITS[unit_id]["vllm_url"]))
+    url = _unit_engine_url(unit_id)
+    if not url:
+        return False
+    name = await _fetch_model_name(client, url)
     if name and _endpoint_epoch.get(unit_id, 0) == epoch:
         _model_names[unit_id] = name
         return True
@@ -110,7 +119,11 @@ async def _init_model_names() -> None:
         return
     async with httpx.AsyncClient(timeout=10) as client:
         await asyncio.gather(
-            *(_store_model_name(client, uid, _endpoint_epoch.get(uid, 0)) for uid in SPARK_UNITS)
+            *(
+                _store_model_name(client, uid, _endpoint_epoch.get(uid, 0))
+                for uid in SPARK_UNITS
+                if _unit_engine_url(uid)
+            )
         )
 
 
@@ -1849,37 +1862,44 @@ async def poll_unit(unit_id: int) -> SparkUnitStats:
     """Poll a single Spark unit for all stats."""
     cfg = SPARK_UNITS[unit_id]
     ssh_target = str(cfg["ssh_target"])
-    vllm_url = str(cfg["vllm_url"])
+    vllm_url = _unit_engine_url(unit_id)
     is_worker = cfg.get("worker", False)
     label = str(cfg["label"])
     declared_engine = cfg.get("engine")
 
-    s = SparkUnitStats(label=label, is_worker=is_worker)
+    s = SparkUnitStats(label=label, is_worker=is_worker, engine_endpoint=vllm_url)
     errors: list[str] = []
 
-    # Fetch HTTP and SSH telemetry concurrently. All nodes may serve a model.
-    metrics_task = asyncio.create_task(_fetch_metrics(vllm_url))
+    # Hardware telemetry is unconditional: a node with no engine endpoint is
+    # still a monitored node. The engine HTTP task exists only when a URL is
+    # configured; a missing endpoint is not a failed request.
     telemetry_task = asyncio.create_task(_fetch_telemetry(ssh_target))
+    metrics_task = asyncio.create_task(_fetch_metrics(vllm_url)) if vllm_url else None
+    log_setting = cfg.get("log")
+    log_port = _endpoint_port(vllm_url) if vllm_url else 0
     # The engine's startup log (memory plan) rides alongside; it is cached and
     # total, so it never raises. poll_unit waits only STACK_LOG_GRACE for it: a
     # slow read finishes into the cache and the next poll takes the plan from there.
-    stack_task = asyncio.create_task(
-        _fetch_stack_log(ssh_target, cfg.get("log"), _endpoint_port(vllm_url))
-    )
+    # An explicit log can be read without a URL; the port lookup cannot.
+    stack_task = None
+    if vllm_url or log_setting not in (None, "off"):
+        stack_task = asyncio.create_task(_fetch_stack_log(ssh_target, log_setting, log_port))
 
     metrics_error: Exception | None = None
-    try:
-        metrics_text = await metrics_task
-        parsed = _parse_engine_metrics(metrics_text)
-        if parsed.model_hosted or metrics_engine(metrics_text) is not None:
-            parsed.label = label
-            parsed.is_worker = is_worker
-            s = parsed
-            s.model_name = _model_names.get(unit_id, "")
-        else:
-            metrics_error = RuntimeError("/metrics served no vllm:/sglang:/tensorfold: series")
-    except Exception as e:
-        metrics_error = e
+    if metrics_task is not None:
+        try:
+            metrics_text = await metrics_task
+            parsed = _parse_engine_metrics(metrics_text)
+            if parsed.model_hosted or metrics_engine(metrics_text) is not None:
+                parsed.label = label
+                parsed.is_worker = is_worker
+                parsed.engine_endpoint = vllm_url
+                s = parsed
+                s.model_name = _model_names.get(unit_id, "")
+            else:
+                metrics_error = RuntimeError("/metrics served no vllm:/sglang:/tensorfold: series")
+        except Exception as e:
+            metrics_error = e
     if metrics_error is not None:
         # Not a metrics endpoint (or metrics are disabled on it): an SGLang
         # server still reports its state over its load API — concurrency and
@@ -1997,11 +2017,13 @@ async def poll_unit(unit_id: int) -> SparkUnitStats:
     # The memory plan rides along only if it is ready: a slow `docker logs` must
     # not hold the node's gpu/mem rows. The read finishes into the cache and the
     # next poll takes it from there.
-    done, _ = await asyncio.wait({stack_task}, timeout=STACK_LOG_GRACE)
-    if done:
-        plan = stack_task.result()
-    else:
-        plan = _stack_plan_now(ssh_target, cfg.get("log"), _endpoint_port(vllm_url))
+    plan = (0, 0, 0)
+    if stack_task is not None:
+        done, _ = await asyncio.wait({stack_task}, timeout=STACK_LOG_GRACE)
+        if done:
+            plan = stack_task.result()
+        else:
+            plan = _stack_plan_now(ssh_target, log_setting, log_port)
     if s.mem_total_bytes > 0:
         s.mem_weights_bytes, s.mem_kv_pool_bytes, s.mem_graphs_bytes = plan
         s.mem_phys_bytes = int(cfg.get("phys_gib", 128)) * _GIB
@@ -2324,8 +2346,12 @@ async def refresh_unit_model_name(unit_id: int, epoch: int) -> bool:
 def _pending_unit(unit_id: int) -> SparkUnitStats:
     """Placeholder for a unit whose first poll has not landed."""
     cfg = SPARK_UNITS[unit_id]
+    url = cfg.get("vllm_url")
     return SparkUnitStats(
-        label=str(cfg["label"]), is_worker=bool(cfg.get("worker", False)), pending=True
+        label=str(cfg["label"]),
+        is_worker=bool(cfg.get("worker", False)),
+        pending=True,
+        engine_endpoint=url if isinstance(url, str) else "",
     )
 
 

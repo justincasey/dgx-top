@@ -1651,6 +1651,169 @@ class PollUnitTests(unittest.IsolatedAsyncioTestCase):
         metrics_mock.assert_awaited_once_with("http://spark.test:8000")
         http_client.assert_not_called()
 
+    async def test_endpoint_less_unit_polls_hardware_only(self):
+        units = {
+            7: {
+                "label": "worker",
+                "ssh_target": "tester@spark.test",
+                "vllm_url": None,
+                "worker": True,
+            }
+        }
+        metrics_mock = AsyncMock()
+        load_mock = AsyncMock()
+        stack_mock = AsyncMock()
+        telemetry_mock = AsyncMock(return_value={"gpu_output": _gpu_line(2190)})
+        with patch.object(collector, "SPARK_UNITS", units):
+            with patch.object(collector, "_fetch_metrics", metrics_mock):
+                with patch.object(collector, "fetch_engine_load", load_mock):
+                    with patch.object(collector, "_fetch_stack_log", stack_mock):
+                        with patch.object(collector, "_fetch_telemetry", telemetry_mock):
+                            stats = await collector.poll_unit(7)
+
+        self.assertTrue(stats.online)
+        self.assertFalse(stats.model_hosted)
+        self.assertEqual(stats.engine_endpoint, "")
+        self.assertEqual(stats.error, "")  # a missing endpoint is not a poll error
+        metrics_mock.assert_not_awaited()
+        load_mock.assert_not_awaited()
+        stack_mock.assert_not_awaited()
+        telemetry_mock.assert_awaited_once_with("tester@spark.test")
+
+    async def test_explicit_log_without_endpoint_is_still_read(self):
+        units = {
+            7: {
+                "label": "worker",
+                "ssh_target": "tester@spark.test",
+                "vllm_url": None,
+                "worker": True,
+                "log": "/var/log/engine.log",
+            }
+        }
+        stack_mock = AsyncMock(return_value=(60 * GIB, 20 * GIB, GIB))
+        telemetry = {"gpu_output": _gpu_line(2190), "thrash_output": _thrash_output()}
+        with patch.object(collector, "SPARK_UNITS", units):
+            with patch.object(collector, "_fetch_metrics", AsyncMock()) as metrics_mock:
+                with patch.object(collector, "fetch_engine_load", AsyncMock()) as load_mock:
+                    with patch.object(collector, "_fetch_stack_log", stack_mock):
+                        with patch.object(
+                            collector, "_fetch_telemetry", AsyncMock(return_value=telemetry)
+                        ):
+                            stats = await collector.poll_unit(7)
+
+        self.assertTrue(stats.online)
+        self.assertEqual(stats.engine_endpoint, "")
+        self.assertEqual(
+            (stats.mem_weights_bytes, stats.mem_kv_pool_bytes, stats.mem_graphs_bytes),
+            (60 * GIB, 20 * GIB, GIB),
+        )
+        stack_mock.assert_awaited_once_with("tester@spark.test", "/var/log/engine.log", 0)
+        metrics_mock.assert_not_awaited()
+        load_mock.assert_not_awaited()
+
+    async def test_configured_url_sets_the_endpoint_identity(self):
+        units = {
+            7: {
+                "label": "head",
+                "ssh_target": "tester@spark.test",
+                "vllm_url": "http://spark.test:8000",
+                "worker": False,
+            }
+        }
+        metrics_mock = AsyncMock(return_value="vllm:generation_tokens_total 100\n")
+        with patch.object(collector, "SPARK_UNITS", units):
+            with patch.object(collector, "_fetch_metrics", metrics_mock):
+                with patch.object(collector, "_fetch_stack_log", AsyncMock(return_value=(0, 0, 0))):
+                    with patch.object(collector, "_fetch_telemetry", AsyncMock(return_value={})):
+                        stats = await collector.poll_unit(7)
+
+        self.assertTrue(stats.model_hosted)
+        self.assertEqual(stats.engine_endpoint, "http://spark.test:8000")
+
+    async def test_init_model_names_skips_a_hardware_only_unit(self):
+        units = {
+            7: {
+                "label": "head",
+                "ssh_target": "tester@spark.test",
+                "vllm_url": "http://spark.test:8000",
+                "worker": False,
+            },
+            8: {
+                "label": "worker",
+                "ssh_target": "tester@spark.test",
+                "vllm_url": None,
+                "worker": True,
+            },
+        }
+        fetch = AsyncMock(return_value="Qwen3.6-27B")
+        collector._model_names.clear()
+        with patch.object(collector, "SPARK_UNITS", units):
+            with patch.object(collector, "_fetch_model_name", fetch):
+                await collector._init_model_names()
+
+        fetch.assert_awaited_once()
+        self.assertEqual(collector._model_names, {7: "Qwen3.6-27B"})
+
+    async def test_refresh_model_name_skips_a_hardware_only_unit(self):
+        units = {
+            7: {
+                "label": "worker",
+                "ssh_target": "tester@spark.test",
+                "vllm_url": None,
+                "worker": True,
+            }
+        }
+        fetch = AsyncMock()
+        with patch.object(collector, "SPARK_UNITS", units):
+            with patch.object(collector.config, "SIMULATION_NODES", None):
+                with patch.object(collector, "_fetch_model_name", fetch):
+                    stored = await collector.refresh_unit_model_name(7, 0)
+
+        self.assertFalse(stored)
+        fetch.assert_not_awaited()
+
+    async def test_log_off_without_endpoint_reads_nothing(self):
+        units = {
+            7: {
+                "label": "worker",
+                "ssh_target": "tester@spark.test",
+                "vllm_url": None,
+                "worker": True,
+                "log": "off",
+            }
+        }
+        stack_mock = AsyncMock()
+        with patch.object(collector, "SPARK_UNITS", units):
+            with patch.object(collector, "_fetch_metrics", AsyncMock()):
+                with patch.object(collector, "fetch_engine_load", AsyncMock()):
+                    with patch.object(collector, "_fetch_stack_log", stack_mock):
+                        with patch.object(
+                            collector,
+                            "_fetch_telemetry",
+                            AsyncMock(return_value={"gpu_output": _gpu_line(2190)}),
+                        ):
+                            stats = await collector.poll_unit(7)
+
+        self.assertTrue(stats.online)
+        stack_mock.assert_not_awaited()
+
+    async def test_store_model_name_skips_a_hardware_only_unit(self):
+        units = {
+            7: {
+                "label": "worker",
+                "ssh_target": "tester@spark.test",
+                "vllm_url": None,
+                "worker": True,
+            }
+        }
+        fetch = AsyncMock()
+        with patch.object(collector, "SPARK_UNITS", units):
+            with patch.object(collector, "_fetch_model_name", fetch):
+                stored = await collector._store_model_name(object(), 7, 0)
+
+        self.assertFalse(stored)
+        fetch.assert_not_awaited()
+
 
 class ThroughputTests(unittest.TestCase):
     def setUp(self):

@@ -13,7 +13,9 @@ def test_init_creates_private_valid_example(tmp_path: Path):
 
     settings = load_config(path)
     assert len(settings.nodes) == 2
-    assert all("example.com" in node.vllm_url for node in settings.nodes)
+    assert settings.nodes[0].vllm_url == "http://spark01.example.com:8000"
+    # The example's tensor-parallel worker rank serves no HTTP endpoint.
+    assert settings.nodes[1].vllm_url is None
     assert path.stat().st_mode & 0o777 == 0o600
 
 

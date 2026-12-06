@@ -140,6 +140,48 @@ def _models(name: str) -> dict:
 
 
 NODE = NodeConfig("spark-1", "spark@spark01", "http://spark01:8000")
+HARDWARE_NODE = NodeConfig("spark-1", "spark@spark01", None, worker=True)
+
+
+async def test_node_host_without_url_uses_the_ssh_hostname(monkeypatch):
+    async def fake_hostname(target: str):
+        assert target == "spark@spark01"
+        return "spark01.lan"
+
+    monkeypatch.setattr(discovery, "_ssh_hostname", fake_hostname)
+
+    assert await discovery.node_host(HARDWARE_NODE) == "spark01.lan"
+
+
+def test_status_without_a_url_is_always_new():
+    assert discovery._status(HARDWARE_NODE, "spark01", 8000) == "new"
+
+
+async def test_scan_node_without_a_url_uses_http_and_the_ssh_host(monkeypatch):
+    _patch_ssh(monkeypatch, f"{SS_MARK}\nLISTEN 0 4096 [::]:8000 [::]:*\n")
+
+    async def fake_hostname(target: str):
+        return "spark01.lan"
+
+    monkeypatch.setattr(discovery, "_ssh_hostname", fake_hostname)
+    requested = _patch_http(
+        monkeypatch,
+        {"http://spark01.lan:8000/metrics": VLLM_METRICS},
+    )
+
+    scan = await discovery.scan_node(1, HARDWARE_NODE)
+
+    assert scan.error is None
+    assert [ep.url for ep in scan.endpoints] == ["http://spark01.lan:8000"]
+    assert "http://spark01.lan:8000/metrics" in requested
+
+
+def test_simulated_scan_without_a_url_falls_back_to_the_label():
+    scan = discovery.simulated_scan(1, HARDWARE_NODE)
+
+    assert scan.error is None
+    assert scan.endpoints
+    assert all(ep.url.startswith("http://spark-1:") for ep in scan.endpoints)
 
 
 # ─── AC1–AC3: listener parsing and filtering ─────────────────────────

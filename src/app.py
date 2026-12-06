@@ -1676,7 +1676,7 @@ class NodeBox(Static):
     def _host(self) -> str:
         try:
             url = self.app.settings.nodes[self.idx].vllm_url
-            host = urlparse(url).hostname
+            host = urlparse(url or "").hostname
             return host or self.app.settings.nodes[self.idx].label
         except Exception:
             return ""

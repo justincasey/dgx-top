@@ -38,6 +38,8 @@ class TopologyInfo:
 class SparkUnitStats:
     label: str = ""
     is_worker: bool = False
+    # Configured engine base URL for this unit; "" = hardware-only or unknown.
+    engine_endpoint: str = ""
     # Placeholder for a node whose first poll has not landed yet (the dashboard
     # does not wait for a slow or unreachable node): "not known yet", not "offline".
     pending: bool = False
@@ -208,13 +210,46 @@ class ClusterStats:
     topology: TopologyInfo = field(default_factory=TopologyInfo)
     switches: list[SwitchStats] = field(default_factory=list)
 
+    def _engine_representatives(self) -> list[SparkUnitStats]:
+        """One unit per distinct engine endpoint, plus every endpoint-less unit.
+
+        An engine endpoint exposes one set of counters, so two cards polling it
+        must not each contribute a rate. Within one endpoint the unit with the
+        largest cumulative generation counter is authoritative (the same rule
+        the per-model history uses), but a unit that just recovered from a
+        failed poll has the largest counter and a not-yet-computed rate; prefer
+        a unit that currently publishes a rate so that recovery cannot zero a
+        live endpoint. If every unit is idle, the largest counter still wins.
+        Units with no endpoint (hardware-only, simulated, or legacy snapshots)
+        have no shared counters and are kept individually."""
+        representatives: dict[str, SparkUnitStats] = {}
+        standalone: list[SparkUnitStats] = []
+        for unit in self.units:
+            endpoint = unit.engine_endpoint.rstrip("/")
+            if not endpoint:
+                standalone.append(unit)
+                continue
+            current = representatives.get(endpoint)
+            if current is None:
+                representatives[endpoint] = unit
+                continue
+            unit_rated = unit.throughput_tok_s > 0 or unit.prompt_throughput_tok_s > 0
+            current_rated = current.throughput_tok_s > 0 or current.prompt_throughput_tok_s > 0
+            if unit_rated != current_rated:
+                if unit_rated:
+                    representatives[endpoint] = unit
+                continue
+            if unit.generation_tokens_total > current.generation_tokens_total:
+                representatives[endpoint] = unit
+        return [*standalone, *representatives.values()]
+
     @property
     def total_throughput(self) -> float:
-        return sum(u.throughput_tok_s for u in self.units)
+        return sum(u.throughput_tok_s for u in self._engine_representatives())
 
     @property
     def total_prompt_throughput(self) -> float:
-        return sum(u.prompt_throughput_tok_s for u in self.units)
+        return sum(u.prompt_throughput_tok_s for u in self._engine_representatives())
 
     @property
     def total_power(self) -> float:
