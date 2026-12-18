@@ -32,7 +32,7 @@
 
 The SERVING pane: generated and prompt token rates, KV-pool use, the request
 queue, the prefix-cache hit rate and TTFT p50/p95, over the oscilloscope chart of
-generation throughput and its Δ5 slope.
+total token throughput (prefill + generation) and its Δ5 slope.
 
 <p align="center">
   <img src="docs/media/dgx-top-detail-node-switch.png" alt="Left: node card with GPU 96% at 63C, 107 GiB of memory split into weights, graphs, KV pool and other, per-core CPU and RoCE throughput. Right: switch tile with CPU, memory, every temperature sensor, fans and PSUs, including a psu1 no-input alarm" width="90%">
