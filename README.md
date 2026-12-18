@@ -371,7 +371,9 @@ desk stretches: the SERVING frame reaches the bottom of the node column and
 keeps whatever slack it has as blank rows inside its own border, so the two
 columns always end on the same row. With several models served at
 once, the requests and ttft rows go per-model (one row each) while the gen row
-reports the cluster aggregate.
+reports the cluster aggregate. When two hosts serve the same model id, each
+host gets its own chart series, labeled `model @ host` with its own hue so the
+lines correlate to their hosts.
 
 ## Memory stack
 
