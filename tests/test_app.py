@@ -2427,9 +2427,11 @@ async def _two_model_app(tmp_path, monkeypatch, hist_a, hist_b, chart=None):
     head = _unit("head")
     head.model_name = "model-a"
     head.generation_tokens_total = 300.0
+    head.prompt_throughput_tok_s = 0.0
     worker = _unit("worker", worker=True)
     worker.model_name = "model-b"
     worker.generation_tokens_total = 100.0
+    worker.prompt_throughput_tok_s = 0.0
     worker.throughput_tok_s = hist_b[-1] if hist_b else 0.0
     head.throughput_tok_s = hist_a[-1] if hist_a else 0.0
     _stub(monkeypatch, [head, worker])
@@ -2638,11 +2640,13 @@ async def test_same_model_on_two_hosts_is_two_correlated_series(tmp_path, monkey
     head.model_name = "model-a"
     head.generation_tokens_total = 300.0
     head.throughput_tok_s = 40.0
+    head.prompt_throughput_tok_s = 0.0
     worker = _unit("worker", worker=True)
     worker.engine_endpoint = "http://192.0.2.11:8000"
     worker.model_name = "model-a"
     worker.generation_tokens_total = 100.0
     worker.throughput_tok_s = 10.0
+    worker.prompt_throughput_tok_s = 0.0
     _stub(monkeypatch, [head, worker])
     app = DGXTop()
     async with app.run_test(size=(132, 44)) as pilot:
@@ -2661,6 +2665,37 @@ async def test_same_model_on_two_hosts_is_two_correlated_series(tmp_path, monkey
         worker.engine_endpoint = head.engine_endpoint
         app._update_ui()
         assert [m["name"] for m in serving._models] == ["model-a"]
+
+
+async def test_prefill_only_host_draws_work_on_chart(tmp_path, monkeypatch):
+    """A host busy on a long prefill has zero decode throughput but real
+    token work; the chart series plots prefill + generation so it is not
+    painted as idle."""
+    from app import DGXTop, ServingBox
+
+    _config(tmp_path / "config.toml", chart="oscilloscope")
+    configure(tmp_path / "config.toml")
+    head = _unit("head")
+    head.engine_endpoint = "http://192.0.2.10:8000"
+    head.model_name = "model-a"
+    head.throughput_tok_s = 0.0
+    head.prompt_throughput_tok_s = 900.0
+    worker = _unit("worker", worker=True)
+    worker.engine_endpoint = "http://192.0.2.11:8000"
+    worker.model_name = "model-a"
+    worker.throughput_tok_s = 25.0
+    worker.prompt_throughput_tok_s = 0.0
+    _stub(monkeypatch, [head, worker])
+    app = DGXTop()
+    async with app.run_test(size=(132, 44)) as pilot:
+        await pilot.pause()
+        await pilot.pause()
+        serving = app.query_one("#serving", ServingBox)
+        got = {m["name"]: m["gen"] for m in serving._models}
+        assert got["model-a @ head"][-1] == 900.0
+        assert got["model-a @ worker"][-1] == 25.0
+        blob = serving.render().plain
+        assert "900 model-a @ head" in blob, blob
 
 
 async def test_model_series_sorted_by_name(tmp_path, monkeypatch):

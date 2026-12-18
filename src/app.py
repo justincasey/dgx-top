@@ -770,7 +770,7 @@ def _oscilloscope_lines(
     pal: Palette,
     label_w: int = 0,
 ) -> list[Text]:
-    """Multi-series decode trace in the oscilloscope grammar the design's
+    """Multi-series throughput trace in the oscilloscope grammar the design's
     reference mock validates: a dim graticule (``·`` verticals over a dotted
     ``┄`` baseline) behind connected braille staircases with NO area fill —
     history dimmed 55% toward the background, the trailing ``BRIGHT_CELLS``
@@ -860,8 +860,8 @@ def _free_row(want: int, taken: set[int], rows: int) -> int:
 
 
 def _slope_row(series: list[tuple[str, str, list[float]]], pal: Palette) -> Text:
-    """The oscilloscope's slope-into-it readout: the aggregate decode delta
-    vs 5 ticks ago. Falling >8% of the current rate escalates to the warn
+    """The oscilloscope's slope-into-it readout: the aggregate token-throughput
+    delta vs 5 ticks ago. Falling >8% of the current rate escalates to the warn
     ``▼ sagging``; anything else reads ``steady``; with under 6 ticks of
     history the row is the honest em dash — a fabricated 0 would read as
     idle."""
@@ -3707,8 +3707,12 @@ class DGXTop(App):
             # "unknown". The gen row and chart leave it blank instead, and
             # the samples from before it lost its counters are dropped for
             # the same reason the cluster series above are.
+            #
+            # The chart plots all token work (prefill + generation): a host
+            # busy on a long prefill has zero decode rate but is doing real
+            # work, and a generation-only series would paint it as idle.
             if u.model_metrics:
-                _record(key, u.throughput_tok_s)
+                _record(key, u.throughput_tok_s + u.prompt_throughput_tok_s)
             else:
                 self.history[key].clear()
         pal = _palette_for(self)

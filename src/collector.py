@@ -334,15 +334,18 @@ ENGINE_PROFILES: Dict[str, Dict[str, Tuple[str, ...]]] = {
     "rexl": {
         # REXL states its KV pool as two raw token gauges (capacity and used),
         # not a 0-1 fraction: the usage percentage is derived from them below.
-        # Its concurrency is split prefilling/decoding; active_sequences is the
-        # total in flight, matching vLLM's num_requests_running semantics.
+        # Its concurrency is split prefilling/decoding (disjoint gauges);
+        # vLLM's num_requests_running is the total in flight, so sum both.
         "generation_tokens": ("completion_tokens_total",),
-        "prompt_tokens": ("prompt_tokens_total",),
+        # prompt_tokens_total counts full prompts at admission (frozen while a
+        # long prefill runs); prefill_tokens_processed_total is the live
+        # backend-work counter, so prefer it and fall back for older engines.
+        "prompt_tokens": ("prefill_tokens_processed_total", "prompt_tokens_total"),
         "ttft": ("request_ttft_seconds",),
         "itl": ("token_batch_itl_seconds",),
         "kv_capacity": ("kv_pool_tokens",),
         "kv_used": ("kv_pool_tokens_used",),
-        "running": ("active_sequences",),
+        "running": ("active_sequences", "prefilling_sequences"),
         "waiting": ("queue_depth",),
         "prefix_hits": ("prefix_cache_hits_total",),
         "prefix_queries": ("prefix_cache_lookups_total",),

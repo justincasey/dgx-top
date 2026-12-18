@@ -852,6 +852,26 @@ class RexlMetricsTests(unittest.TestCase):
         collector._update_prefix_hit_rate(1, s)
         self.assertAlmostEqual(s.kv_prefix_hit_rate, 26 / 31 * 100)
 
+    def test_rexl_live_prefill_work_and_prefilling_concurrency(self):
+        # prompt_tokens_total counts full prompts at admission and stays
+        # frozen during a long prefill; the live backend counter is the
+        # prefill work. Running requests include both prefilling and decoding
+        # sequences (disjoint gauges).
+        payload = self._payload().replace(
+            "rexl3_active_sequences 2\n",
+            "rexl3_active_sequences 2\n"
+            "rexl3_prefilling_sequences 1\n"
+            "rexl3_prefill_tokens_processed_total 800000\n",
+        )
+        s = collector._parse_engine_metrics(payload)
+
+        self.assertEqual(s.requests_running, 3)
+        self.assertEqual(s.prompt_tokens_total, 800000.0)
+        collector._update_prompt_throughput(1, s, 10.0)
+        s.prompt_tokens_total = 801000.0
+        collector._update_prompt_throughput(1, s, 11.0)
+        self.assertEqual(s.prompt_throughput_tok_s, 1000.0)
+
     def test_rexl_zero_used_gauge_is_a_real_empty_pool_not_a_missing_reading(self):
         payload = self._payload().replace(
             "rexl3_kv_pool_tokens_used 529536", "rexl3_kv_pool_tokens_used 0"
