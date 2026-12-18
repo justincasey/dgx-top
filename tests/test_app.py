@@ -2625,6 +2625,44 @@ async def test_gen_row_reports_the_cluster_rate(tmp_path, monkeypatch):
         assert m.group(1) == f"{app.cluster.total_throughput:.0f}", gen_row.plain
 
 
+async def test_same_model_on_two_hosts_is_two_correlated_series(tmp_path, monkeypatch):
+    """Two hosts serving the same model id render as two distinct lines,
+    each labeled with its host and carrying its own hue and history; a
+    worker re-reporting the same endpoint still collapses to one series."""
+    from app import DGXTop, ServingBox
+
+    _config(tmp_path / "config.toml", chart="oscilloscope")
+    configure(tmp_path / "config.toml")
+    head = _unit("head")
+    head.engine_endpoint = "http://192.0.2.10:8000"
+    head.model_name = "model-a"
+    head.generation_tokens_total = 300.0
+    head.throughput_tok_s = 40.0
+    worker = _unit("worker", worker=True)
+    worker.engine_endpoint = "http://192.0.2.11:8000"
+    worker.model_name = "model-a"
+    worker.generation_tokens_total = 100.0
+    worker.throughput_tok_s = 10.0
+    _stub(monkeypatch, [head, worker])
+    app = DGXTop()
+    async with app.run_test(size=(132, 44)) as pilot:
+        await pilot.pause()
+        await pilot.pause()
+        serving = app.query_one("#serving", ServingBox)
+        assert [m["name"] for m in serving._models] == ["model-a @ head", "model-a @ worker"]
+        assert len({m["color"] for m in serving._models}) == 2
+        assert list(app.history["gen-model-a @ head"])[-1] == 40.0
+        assert list(app.history["gen-model-a @ worker"])[-1] == 10.0
+        blob = serving.render().plain
+        assert "model-a @ head" in blob and "model-a @ worker" in blob, blob
+        assert "model-a" not in app._host_model.split(" · "), app._host_model
+
+        # A TP-worker card polling the same endpoint collapses onto the host.
+        worker.engine_endpoint = head.engine_endpoint
+        app._update_ui()
+        assert [m["name"] for m in serving._models] == ["model-a"]
+
+
 async def test_model_series_sorted_by_name(tmp_path, monkeypatch):
     """AC7: legend and series order is sorted by model name regardless of
     the unit encounter order."""

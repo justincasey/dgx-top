@@ -3654,17 +3654,36 @@ class DGXTop(App):
                 "dropped %d non-finite sample(s): %s", len(skipped), ", ".join(sorted(set(skipped)))
             )
 
-        # One time-series series per served model: an endpoint re-reporting
-        # the same engine (a TP worker sharing the pool, say) must never
-        # split or double a model's line, so within each model name the unit
-        # carrying the largest cumulative counter is the authoritative
-        # reporter.
-        reps: dict[str, SparkUnitStats] = {}
+        # One time-series series per distinct serving endpoint: two hosts
+        # serving the same model id are two lines (each correlated to its
+        # host label), while an endpoint re-reporting the same engine (a TP
+        # worker sharing the pool, say) must never split or double a model's
+        # line. Within one endpoint the unit carrying the largest cumulative
+        # counter is the authoritative reporter. Endpoint-less units keep the
+        # legacy per-model grouping.
+        groups: dict[tuple[str, str], SparkUnitStats] = {}
         for u in hosted_units:
-            name = u.model_name or u.label
-            cur = reps.get(name)
+            base = u.model_name or u.label
+            endpoint = u.engine_endpoint.rstrip("/")
+            gkey = (endpoint, base)
+            cur = groups.get(gkey)
             if cur is None or u.generation_tokens_total > cur.generation_tokens_total:
-                reps[name] = u
+                groups[gkey] = u
+        base_counts = collections.Counter(
+            (u.model_name or u.label).casefold() for u in groups.values()
+        )
+        reps: dict[str, SparkUnitStats] = {}
+        base_of: dict[str, str] = {}
+        for _gkey, u in sorted(
+            groups.items(), key=lambda kv: (kv[1].model_name or kv[1].label, kv[1].label)
+        ):
+            base = u.model_name or u.label
+            name = f"{base} @ {u.label}" if base_counts[base.casefold()] > 1 else base
+            if name in reps:
+                # Labels are expected unique; keep series distinct even if not.
+                name = f"{name} ({u.engine_endpoint or u.label})"
+            reps[name] = u
+            base_of[name] = base
         gen_keys = {f"gen-{name}" for name in reps}
         for key in [k for k in list(self.history) if k.startswith("gen-") and k not in gen_keys]:
             self.history.pop(key)
@@ -3707,14 +3726,22 @@ class DGXTop(App):
         # renders a hue a live locked model holds. Past eight live models
         # the cycle repeats across the free hues.
         locked = self._locked_model_colors()
-        live_names = {name.casefold() for name in reps}
-        live_locked = {n: h for n, h in locked.items() if n in live_names}
-        locked_hexes = {h.lower() for h in live_locked.values()}
+        # A lock names a model id; when two hosts serve that id, the model's
+        # first live series takes the lock and the others auto-assign a
+        # distinct hue so the hosts stay distinguishable in the chart.
+        series_locked: dict[str, str] = {}
+        locked_bases: set[str] = set()
+        for name in sorted(reps):
+            base = base_of[name].casefold()
+            if base in locked and base not in locked_bases:
+                locked_bases.add(base)
+                series_locked[name] = locked[base]
+        locked_hexes = {locked[base] for base in locked_bases}
         live_used: set[int] = set()
         slots: dict[str, int] = {}
         for name in sorted(reps):
-            if name.casefold() in locked:
-                # A locked model holds no slot; drop any stale mapping.
+            if name in series_locked:
+                # A locked series holds no slot; drop any stale mapping.
                 self._model_hue.pop(name, None)
                 continue
             held = self._model_hue.get(name)
@@ -3725,7 +3752,7 @@ class DGXTop(App):
                 slots[name] = held
                 live_used.add(held)
         for name in sorted(reps):
-            if name.casefold() in locked:
+            if name in series_locked:
                 continue
             if name in slots:
                 continue
@@ -3754,8 +3781,8 @@ class DGXTop(App):
         models_payload = [
             dict(
                 name=name,
-                color=locked[name.casefold()]
-                if name.casefold() in locked
+                color=series_locked[name]
+                if name in series_locked
                 else series_hue(slots[name], pal),
                 gen=list(self.history.get(f"gen-{name}", [])),
                 req=u.requests_running,
