@@ -706,6 +706,21 @@ def _parse_engine_metrics(text: str) -> SparkUnitStats:
     # prompt-throughput baseline onto a different source (false spike on
     # recovery).
     ptot, _ = _series_ladder(lines, *_metric_names(engine, "prompt_tokens"))
+    if engine == "vllm":
+        # vLLM's prompt_tokens_total counts prefix-cache hits at admission
+        # along with real prefill work, so its rate spikes on cache-heavy
+        # long prompts. Prefer the local_compute source counter when present
+        # (the actual prefill work); older engines without the split fall
+        # back to the total.
+        compute = [
+            v
+            for lbl, v in _labeled_series(
+                lines, f"{_ns_prefix(engine)}prompt_tokens_by_source_total", key=None
+            )
+            if lbl is not None and 'source="local_compute"' in lbl
+        ]
+        if compute:
+            ptot = compute
     s.prompt_tokens_total = sum(ptot)
 
     if has_gen_tokens or s.kv_total_blocks > 0 or s.requests_running > 0 or s.ttft_p50_ms > 0:

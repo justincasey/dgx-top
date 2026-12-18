@@ -318,7 +318,9 @@ class LabelConflationTests(unittest.TestCase):
         )
         self.assertEqual(stats.generation_tokens_total, 264348.0)
 
-    def test_prompt_token_variant_series_are_excluded(self):
+    def test_prompt_tokens_use_local_compute_source_not_cache_hits(self):
+        # prompt_tokens_total counts prefix-cache hits at admission alongside
+        # real prefill; only the local_compute source is actual prefill work.
         stats = collector._parse_engine_metrics(
             'vllm:prompt_tokens_total{model_name="a"} 3.6e+07\n'
             'vllm:prompt_tokens_created{model_name="a"} 1.7887e+09\n'
@@ -326,7 +328,12 @@ class LabelConflationTests(unittest.TestCase):
             'vllm:prompt_tokens_by_source_total{model_name="a",source="local_cache_hit"} 3.3e+07\n'
             'vllm:prompt_tokens_cached_total{model_name="a"} 3.3e+07\n'
         )
-        self.assertEqual(stats.prompt_tokens_total, 3.6e7)
+        self.assertEqual(stats.prompt_tokens_total, 2.5e6)
+        # No source split (older vLLM): fall back to the total counter.
+        fallback = collector._parse_engine_metrics(
+            'vllm:prompt_tokens_total{model_name="a"} 3.6e+07\n'
+        )
+        self.assertEqual(fallback.prompt_tokens_total, 3.6e7)
 
     def test_waiting_by_reason_does_not_override_the_gauge(self):
         # The old prefix match let the last by_reason line overwrite the
