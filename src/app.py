@@ -859,25 +859,6 @@ def _free_row(want: int, taken: set[int], rows: int) -> int:
     return want
 
 
-def _slope_row(series: list[tuple[str, str, list[float]]], pal: Palette) -> Text:
-    """The oscilloscope's slope-into-it readout: the aggregate decode delta
-    vs 5 ticks ago. Falling >8% of the current rate escalates to the warn
-    ``▼ sagging``; anything else reads ``steady``; with under 6 ticks of
-    history the row is the honest em dash — a fabricated 0 would read as
-    idle."""
-    live = [d for _, _, d in series]
-    if not live or any(len(d) < 6 for d in live):
-        return Text.assemble(Text("Δ5     ", style=pal.dim), Text("—", style=pal.dim))
-    cur = sum(d[-1] for d in live)
-    delta = cur - sum(d[-6] for d in live)
-    falling = delta < -cur * 0.08
-    return Text.assemble(
-        Text("Δ5     ", style=pal.dim),
-        Text(f"{delta:+.0f} tok/s", style=f"bold {pal.warn if falling else pal.ok}"),
-        Text("  ▼ sagging" if falling else "  steady", style=pal.warn if falling else pal.dim),
-    )
-
-
 # ─── Chrome: waybar (the only chrome; footer removed) ────────────────
 
 
@@ -1286,10 +1267,7 @@ class ServingBox(Static):
         interior = self._interior_rows(pal, row_w + 4, _density(self), tier)
         if self.expected_height:
             interior = interior[: max(1, self.expected_height - 2)]
-        foot = (
-            1 if getattr(getattr(self.app, "settings", None), "chart", "") == "oscilloscope" else 0
-        )
-        chart = self._chart(pal, chart_w + 4, max(1, len(interior) - foot))
+        chart = self._chart(pal, chart_w + 4, max(1, len(interior)))
         blank = Text(" " * chart_w)
         rows: list[Text] = []
         for i, row in enumerate(interior):
@@ -1343,7 +1321,7 @@ class ServingBox(Static):
             if gutter:
                 labels = _axis_labels(hi, chart_rows, gutter, pal)
                 chart = [Text.assemble(lab, row) for lab, row in zip(labels, chart)]
-            return chart + [_slope_row(series, pal)]
+            return chart
         body = max(1, width - 4 - gutter - 1)
         if gutter and body < 12:
             gutter = 0
@@ -2582,11 +2560,10 @@ def _grid_height(n: int, cols: int, tile: int, tier: str) -> int:
     return rows * tile + max(0, rows - 1) * gutter
 
 
-def _serving_height(base: int, chart: int, chart_mode: str = "area") -> int:
+def _serving_height(base: int, chart: int) -> int:
     """Rendered SERVING height: interior rows, a spacer before the chart, the
-    chart itself (plus the oscilloscope's Δ row), and the two border rows."""
-    foot = 1 if chart_mode == "oscilloscope" else 0
-    return base + (1 + chart + foot if chart else 0) + 2
+    chart itself, and the two border rows."""
+    return base + (1 + chart if chart else 0) + 2
 
 
 def _chart_rows_for(tier: str, chart_mode: str, room: int) -> int:
@@ -2636,7 +2613,7 @@ def _tier_fit(
             if sw < SERVING_NARROW_WIDTH
             else _chart_rows_for(tier, chart_mode, avail - (base + 2) - 1)
         )
-        serv_h = _serving_height(base, chart, chart_mode)
+        serv_h = _serving_height(base, chart)
         fits = node_h <= avail and serv_h <= avail
         return fits, cols, node_h, serv_h, chart
     if tier == "floor":
@@ -2652,7 +2629,7 @@ def _tier_fit(
         return fits, cols, node_h, serv_h, 0
     spare = avail - (base + 2 + GRID_GUTTER + node_h) - 1
     chart = 0 if width < SERVING_NARROW_WIDTH else _chart_rows_for(tier, chart_mode, spare)
-    serv_h = _serving_height(base, chart, chart_mode)
+    serv_h = _serving_height(base, chart)
     fits = serv_h + GRID_GUTTER + node_h <= avail
     return fits, cols, node_h, serv_h, chart
 
@@ -3400,8 +3377,7 @@ class DGXTop(App):
             # engine) is what sets the pane's height, so the chart takes the
             # difference and gains the resolution for it.
             base = _serving_base(tier, sw, self._models_n)
-            foot = 1 if self.settings.chart == "oscilloscope" else 0
-            chart = max(chart, max(serv_h, node_h, fabric_h) - 2 - base - 1 - foot)
+            chart = max(chart, max(serv_h, node_h, fabric_h) - 2 - base - 1)
         if (
             density == self.density
             and cols == self.cols

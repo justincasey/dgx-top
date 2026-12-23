@@ -13,8 +13,8 @@ meter_treatment = "spark"
 #   area         = four-row ramp-coloured strip, no gutter or overlays
 #                  (the reference footer)
 #   oscilloscope = dim graticule, bright leading window, edge markers and
-#                  inline labels, Δ5 slope readout (default); fills the
-#                  spare height, and moves beside the rows on a wide, short pane
+#                  inline labels (default); fills the spare height, and
+#                  moves beside the rows on a wide, short pane
 #   lines        = legacy smooth braille lines with translucent fills; also
 #                  fills the spare height
 chart = "oscilloscope"

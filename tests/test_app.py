@@ -1296,7 +1296,7 @@ async def test_load_only_cluster_paints_no_rate_and_keeps_no_series(tmp_path: Pa
         # must not be painted as a flat zero), and the empty chart stays blank.
         gen = next(ln for ln in interior if ln.startswith("gen "))
         assert "— tok/s" in gen and "0 tok/s" not in gen, gen
-        chart = interior[-(app._chart_rows + 2) : -2]
+        chart = interior[-(app._chart_rows + 1) : -1]
         assert not any("\u2800" <= c <= "\u28ff" for c in "\n".join(chart)), chart
         assert not any(c in "▁▂▃▄▅▆▇█" for c in chart[0]), chart
         assert "— tok/s" in next(ln for ln in interior if ln.startswith("prompt ")), interior
@@ -1325,7 +1325,7 @@ async def test_load_only_cluster_paints_no_rate_and_keeps_no_series(tmp_path: Pa
         ]
         # The counter-bearing poll feeds the chart: a block-glyph area trace
         # appears with the real rate in the gen row.
-        chart = measured[-(app._chart_rows + 2) : -2]
+        chart = measured[-(app._chart_rows + 1) : -1]
         blob = "\n".join(chart)
         assert any(c in "▁▂▃▄▅▆▇█" for c in blob), chart
         assert "84 tok/s" in next(ln for ln in measured if ln.startswith("gen "))
@@ -1362,7 +1362,7 @@ async def test_two_load_only_models_paint_an_unknown_prompt_rate(tmp_path: Path,
         gen = next(ln for ln in interior if ln.startswith("gen "))
         assert "— tok/s" in gen, gen
         assert not any(c in "▁▂▃▄▅▆▇█" for c in gen), gen
-        chart = interior[-(app._chart_rows + 2) : -2]
+        chart = interior[-(app._chart_rows + 1) : -1]
         assert not any("\u2800" <= c <= "\u28ff" for c in "\n".join(chart)), chart
         assert not any(c in "▁▂▃▄▅▆▇█" for c in chart[0]), chart
 
@@ -2022,7 +2022,7 @@ async def test_wide_short_pane_puts_the_chart_beside_the_rows(tmp_path: Path, mo
         for line in body:
             left, right = line[:ROW_COL_W], line[ROW_COL_W + 1 :]
             assert left.strip() and right.strip(), line
-            assert any(is_mark(ch) for ch in right) or right.lstrip().startswith("Δ"), line
+            assert any(is_mark(ch) for ch in right), line
             assert len(line) < width, (len(line), width)
         assert body[0].startswith("gen ") and body[-1].startswith("kv ")
 
@@ -2459,7 +2459,7 @@ async def test_chart_y_axis_gutter_and_suppression(tmp_path: Path, monkeypatch):
         rows = serving.render().split("\n")
         assert all(t.cell_len == w for t in rows)
         content = rows[1:-1]  # strip box top/bottom borders
-        chart = [t.plain[2:] for t in content[-app._chart_rows - 1 : -1]]  # strip "│ "
+        chart = [t.plain[2:] for t in content[-app._chart_rows :]]  # strip "│ "
         assert len(chart) == app._chart_rows, (len(chart), app._chart_rows)
         assert chart[0].startswith("100 "), chart[0]
         assert chart[app._chart_rows // 2].startswith(" 50 "), chart[app._chart_rows // 2]
@@ -2478,9 +2478,9 @@ async def test_chart_y_axis_gutter_and_suppression(tmp_path: Path, monkeypatch):
 
 async def test_oscilloscope_chart_grammar(tmp_path, monkeypatch):
     """AC: the default decode chart is the oscilloscope — dim graticule and
-    dotted baseline behind braille traces with NO area fill, one edge
-    marker per series with an inline value+name label, and the Δ5 slope
-    row under the chart. The kv tail carries the merged percentage."""
+    dotted baseline behind braille traces with NO area fill, and one edge
+    marker per series with an inline value+name label. The kv tail carries
+    the merged percentage."""
     from app import ServingBox
 
     hist = [20 + (i * 5) % 60 for i in range(24)]  # hi=75, last=75, rising tail
@@ -2488,7 +2488,7 @@ async def test_oscilloscope_chart_grammar(tmp_path, monkeypatch):
         serving = app.query_one("#serving", ServingBox)
         rows = serving.render().plain.split("\n")
         interior = rows[1:-1]
-        chart = interior[-app._chart_rows - 1 : -1]  # slope row excluded
+        chart = interior[-app._chart_rows :]
         blob = "\n".join(chart)
         # the chart rows fit the interior exactly: a stray '…' means the
         # axis/label budget overflowed and _fit truncated the row
@@ -2498,8 +2498,8 @@ async def test_oscilloscope_chart_grammar(tmp_path, monkeypatch):
         assert "███" not in blob, "oscilloscope carries no area fill"
         assert blob.count("◉") == 2, blob
         assert "model-a" in blob and "model-b" in blob, blob
-        slope = interior[-1]
-        assert "Δ5" in slope and "steady" in slope, slope
+        plain = "\n".join(interior)
+        assert "Δ5" not in plain and "sagging" not in plain and "steady" not in plain, plain
         kv_row = next(ln for ln in interior if ln[2:].startswith("kv "))
         assert "tok" in kv_row, kv_row
         assert any(ln[2:].startswith("kv%") for ln in interior), interior
@@ -2507,8 +2507,7 @@ async def test_oscilloscope_chart_grammar(tmp_path, monkeypatch):
 
 async def test_lines_mode_keeps_legacy_chart(tmp_path, monkeypatch):
     """AC: chart = "lines" restores the legacy fill-line chart — compositing
-    area fills under the lines, no graticule, no edge markers, no slope
-    row."""
+    area fills under the lines, no graticule, no edge markers."""
     from app import ServingBox
 
     hist = [20 + (i * 7) % 50 for i in range(24)]
@@ -2520,24 +2519,6 @@ async def test_lines_mode_keeps_legacy_chart(tmp_path, monkeypatch):
         blob = "\n".join(chart)
         assert "███" in blob, "legacy area fill present"
         assert "·" not in blob and "◉" not in blob, blob
-        assert "Δ5" not in "\n".join(interior), interior
-
-
-def test_slope_row_states():
-    """AC: the Δ5 slope row escalates to warn when aggregate decode falls
-    >8%, reads steady otherwise, and stays an honest em dash with too
-    little history."""
-    from app import _slope_row
-    from themes import build_palette, get_theme
-
-    pal = build_palette(get_theme("dgx-aeon"))
-    rising = _slope_row([("", "#ffffff", [100.0 + i for i in range(24)])], pal)
-    assert "steady" in rising.plain and "▼" not in rising.plain
-    sag = _slope_row([("", "#ffffff", [200.0 - i * 3 for i in range(24)])], pal)
-    assert "▼ sagging" in sag.plain
-    short = _slope_row([("", "#ffffff", [1.0] * 5)], pal)
-    assert "—" in short.plain and "steady" not in short.plain
-    assert "—" in _slope_row([], pal).plain
 
 
 def test_serving_base_modes():
