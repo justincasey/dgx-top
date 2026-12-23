@@ -2027,6 +2027,62 @@ async def test_wide_short_pane_puts_the_chart_beside_the_rows(tmp_path: Path, mo
         assert body[0].startswith("gen ") and body[-1].startswith("kv ")
 
 
+@pytest.mark.parametrize("height", [22, 24])
+async def test_stacked_roomy_side_chart_layout_stays_triggerable(
+    tmp_path: Path, monkeypatch, height: int
+):
+    """The reference wide-short desk: full-width roomy SERVING hero with the
+    chart beside its rows and one row of full node cards below. Fit must keep
+    this layout reachable across the short-height band rather than only at one
+    exact terminal height."""
+    import app as app_module
+    from app import DGXTop, NodeBox, ServingBox, SwitchBox
+
+    cfg = tmp_path / "config.toml"
+    _config_cluster(cfg, 6)
+    with cfg.open("a") as fh:
+        fh.write(
+            '[[switches]]\nlabel = "mikrotik-804"\nurl = "http://192.0.2.200"\nuser = "monitor"\n'
+        )
+    configure(cfg)
+    units = [_unit(f"spark-{i}", worker=(i > 1)) for i in range(1, 7)]
+    switch = _switch(label="mikrotik-804")
+
+    async def fake_poll():
+        return ClusterStats(
+            units=units,
+            switches=[switch],
+            topology=TopologyInfo(topology_type="SWITCHED"),
+        )
+
+    monkeypatch.setattr(app_module, "poll_cluster", fake_poll)
+    app = DGXTop()
+    async with app.run_test(size=(184, height)) as pilot:
+        await pilot.pause()
+        await pilot.pause()
+        _seed_history_n(app, 6)
+        assert not app.tiled and not app.fabric_rail
+        assert app.density == "roomy"
+        serving = app.query_one("#serving", ServingBox)
+        lines = serving.render().plain.splitlines()
+        assert len(lines) == 10  # 8 interior rows + frame
+        interior = [ln[2:-2] for ln in lines[1:-1]]
+        assert len(interior) == 8
+        for i, line in enumerate(interior):
+            left, right = line[:57], line[58:]
+            if i != 4:  # the roomy spacer row has no metric text
+                assert left.strip(), line
+            assert right.strip(), line
+            assert any(0x2800 <= ord(ch) <= 0x28FF or ch in "·◉┄" for ch in right), line
+        blob = "\n".join(interior)
+        assert "Δ5" not in blob and "sagging" not in blob and "steady" not in blob
+        cards = [*app.query(NodeBox), *app.query(SwitchBox)]
+        assert len(cards) == 7
+        assert {card.region.y for card in cards} == {serving.region.bottom + 1}
+        assert {card.region.height for card in cards} == {10}
+        assert app.screen.max_scroll_y == 0
+
+
 async def test_tiled_serving_frame_spans_the_node_column(tmp_path: Path, monkeypatch):
     """The desk stretches its columns, so the serving frame reaches the
     bottom of the node stack and keeps its slack inside the border. Without

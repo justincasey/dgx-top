@@ -85,6 +85,17 @@ SERVING_GRAPH_W = 22
 SERVING_ROW_COL_W = 57
 SERVING_SIDE_CHART_MIN = 20  # narrowest useful side chart
 SERVING_SIDE_MIN_ROWS = 4  # under this, a stacked chart is not worth a row
+
+
+def _side_chart_width_ok(width: int) -> bool:
+    """True when a serving pane can carry the metric column and a useful
+    chart beside it."""
+    return (
+        width >= SERVING_NARROW_WIDTH
+        and width - 4 >= SERVING_ROW_COL_W + 1 + SERVING_SIDE_CHART_MIN
+    )
+
+
 _TAB_GAP = 3  # rule cells required between a window's title tab and meta tab
 
 # The `area` renderer is the reference's fixed four-row footer: it never
@@ -1210,11 +1221,7 @@ class ServingBox(Static):
         # chart takes the pane's right-hand side at the full interior height
         # instead of leaving half the frame empty.
         below = height - 2 - len(interior) - 1 if height else chart_rows
-        side = (
-            width >= SERVING_NARROW_WIDTH
-            and width - 4 >= SERVING_ROW_COL_W + 1 + SERVING_SIDE_CHART_MIN
-            and below < SERVING_SIDE_MIN_ROWS
-        )
+        side = _side_chart_width_ok(width) and below < SERVING_SIDE_MIN_ROWS
         if side:
             rows = self._side_rows(pal, width, tier)
             chart_rows = 0  # the chart is already in the rows, beside them
@@ -2629,6 +2636,17 @@ def _tier_fit(
         return fits, cols, node_h, serv_h, 0
     spare = avail - (base + 2 + GRID_GUTTER + node_h) - 1
     chart = 0 if width < SERVING_NARROW_WIDTH else _chart_rows_for(tier, chart_mode, spare)
+    # The renderer moves a short stacked chart beside the metric rows once
+    # fewer than SERVING_SIDE_MIN_ROWS remain underneath. Mirror that choice
+    # here: a tier whose minimum stacked chart overflows its spare rows (or
+    # resolves below the side threshold) keeps its rows and gets no stacked
+    # chart, so the side layout can win over a denser/tiled fallback.
+    if (
+        _side_chart_width_ok(width)
+        and tier in ("roomy", "compact")
+        and (chart < SERVING_SIDE_MIN_ROWS or chart > max(0, spare))
+    ):
+        chart = 0
     serv_h = _serving_height(base, chart)
     fits = serv_h + GRID_GUTTER + node_h <= avail
     return fits, cols, node_h, serv_h, chart
