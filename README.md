@@ -32,7 +32,7 @@
 
 The SERVING pane: generated and prompt token rates, KV-pool use, the request
 queue, the prefix-cache hit rate and TTFT p50/p95, over the oscilloscope chart of
-generation throughput and its Δ5 slope.
+generation throughput.
 
 <p align="center">
   <img src="docs/media/dgx-top-detail-node-switch.png" alt="Left: node card with GPU 96% at 63C, 107 GiB of memory split into weights, graphs, KV pool and other, per-core CPU and RoCE throughput. Right: switch tile with CPU, memory, every temperature sensor, fans and PSUs, including a psu1 no-input alarm" width="90%">
@@ -178,7 +178,7 @@ worker = true
 | `history_length` | Number of samples retained in memory, from 10 to 1000                       |
 | `theme`          | Color theme name; see [Themes](#themes)                                    |
 | `meter_treatment`| Style for the GPU / memory / KV% meters: `spark` (default), `gradient`, `tick`, or `line` |
-| `chart`          | SERVING chart renderer: `oscilloscope` (default: graticule, axis, edge markers, Δ slope), `area` (four-row ramp strip) or `lines` (legacy braille); the instrumented renderers fill the spare height and move beside the rows on a wide, short pane |
+| `chart`          | SERVING chart renderer: `oscilloscope` (default: graticule, axis, edge markers), `area` (four-row ramp strip) or `lines` (legacy braille); the instrumented renderers fill the spare height and move beside the rows on a wide, short pane |
 | `quiet`          | Calm the whole UI: identity hues render neutral; colour appears only on caution/critical |
 | `clock_ceiling_mhz` | Default GPU clock ceiling in MHz for the `c` menu, applied as `nvidia-smi -lgc 0,<ceiling>`, from 1500 to 2400 (default 2200); the menu opens on the recorded lock instead when the nodes have one |
 | `[[models]]`      | Optional per-model hue locks for the SERVING pane; see [Model color locks](#model-color-locks) |

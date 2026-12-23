@@ -85,6 +85,17 @@ SERVING_GRAPH_W = 22
 SERVING_ROW_COL_W = 57
 SERVING_SIDE_CHART_MIN = 20  # narrowest useful side chart
 SERVING_SIDE_MIN_ROWS = 4  # under this, a stacked chart is not worth a row
+
+
+def _side_chart_width_ok(width: int) -> bool:
+    """True when a serving pane can carry the metric column and a useful
+    chart beside it."""
+    return (
+        width >= SERVING_NARROW_WIDTH
+        and width - 4 >= SERVING_ROW_COL_W + 1 + SERVING_SIDE_CHART_MIN
+    )
+
+
 _TAB_GAP = 3  # rule cells required between a window's title tab and meta tab
 
 # The `area` renderer is the reference's fixed four-row footer: it never
@@ -859,25 +870,6 @@ def _free_row(want: int, taken: set[int], rows: int) -> int:
     return want
 
 
-def _slope_row(series: list[tuple[str, str, list[float]]], pal: Palette) -> Text:
-    """The oscilloscope's slope-into-it readout: the aggregate decode delta
-    vs 5 ticks ago. Falling >8% of the current rate escalates to the warn
-    ``▼ sagging``; anything else reads ``steady``; with under 6 ticks of
-    history the row is the honest em dash — a fabricated 0 would read as
-    idle."""
-    live = [d for _, _, d in series]
-    if not live or any(len(d) < 6 for d in live):
-        return Text.assemble(Text("Δ5     ", style=pal.dim), Text("—", style=pal.dim))
-    cur = sum(d[-1] for d in live)
-    delta = cur - sum(d[-6] for d in live)
-    falling = delta < -cur * 0.08
-    return Text.assemble(
-        Text("Δ5     ", style=pal.dim),
-        Text(f"{delta:+.0f} tok/s", style=f"bold {pal.warn if falling else pal.ok}"),
-        Text("  ▼ sagging" if falling else "  steady", style=pal.warn if falling else pal.dim),
-    )
-
-
 # ─── Chrome: waybar (the only chrome; footer removed) ────────────────
 
 
@@ -1229,11 +1221,7 @@ class ServingBox(Static):
         # chart takes the pane's right-hand side at the full interior height
         # instead of leaving half the frame empty.
         below = height - 2 - len(interior) - 1 if height else chart_rows
-        side = (
-            width >= SERVING_NARROW_WIDTH
-            and width - 4 >= SERVING_ROW_COL_W + 1 + SERVING_SIDE_CHART_MIN
-            and below < SERVING_SIDE_MIN_ROWS
-        )
+        side = _side_chart_width_ok(width) and below < SERVING_SIDE_MIN_ROWS
         if side:
             rows = self._side_rows(pal, width, tier)
             chart_rows = 0  # the chart is already in the rows, beside them
@@ -1286,10 +1274,7 @@ class ServingBox(Static):
         interior = self._interior_rows(pal, row_w + 4, _density(self), tier)
         if self.expected_height:
             interior = interior[: max(1, self.expected_height - 2)]
-        foot = (
-            1 if getattr(getattr(self.app, "settings", None), "chart", "") == "oscilloscope" else 0
-        )
-        chart = self._chart(pal, chart_w + 4, max(1, len(interior) - foot))
+        chart = self._chart(pal, chart_w + 4, max(1, len(interior)))
         blank = Text(" " * chart_w)
         rows: list[Text] = []
         for i, row in enumerate(interior):
@@ -1343,7 +1328,7 @@ class ServingBox(Static):
             if gutter:
                 labels = _axis_labels(hi, chart_rows, gutter, pal)
                 chart = [Text.assemble(lab, row) for lab, row in zip(labels, chart)]
-            return chart + [_slope_row(series, pal)]
+            return chart
         body = max(1, width - 4 - gutter - 1)
         if gutter and body < 12:
             gutter = 0
@@ -2574,6 +2559,24 @@ def _node_grid_columns(n: int, grid_w: int, tiled: bool) -> int:
     return _node_layout(grid_w, n)[0]
 
 
+_NODE_GRAMMAR_RANK = {"text": 0, "meter": 1, "full": 2}
+
+
+def _node_grid_shape(n: int, width: int, avail: int, tier: str, tiled: bool) -> tuple[int, int]:
+    """(node-grammar richness, grid rows) for a layout candidate.
+
+    Mirrors ``_tier_fit``'s tile width and grammar choice so the equal-tier
+    tie-break measures the cards the renderer will actually paint. ``width``
+    is the desk width (SERVING + node column)."""
+    grid_w = width - _serving_tiled_width(width) - TILING_GUTTER if tiled else width
+    if tier == "floor":
+        cols = _floor_cols(grid_w, n, avail - SERVING_ROWS_FLOOR)
+    else:
+        cols = _node_grid_columns(n, grid_w, tiled)
+    grammar = _node_grammar(tier, _tile_width(grid_w, cols))
+    return _NODE_GRAMMAR_RANK[grammar], -(-n // cols)
+
+
 def _grid_height(n: int, cols: int, tile: int, tier: str) -> int:
     """Height of a node grid: ``tile`` rows per tile row, GRID_GUTTER blank
     rows between tile rows (floor packs bare table lines flush)."""
@@ -2582,11 +2585,10 @@ def _grid_height(n: int, cols: int, tile: int, tier: str) -> int:
     return rows * tile + max(0, rows - 1) * gutter
 
 
-def _serving_height(base: int, chart: int, chart_mode: str = "area") -> int:
+def _serving_height(base: int, chart: int) -> int:
     """Rendered SERVING height: interior rows, a spacer before the chart, the
-    chart itself (plus the oscilloscope's Δ row), and the two border rows."""
-    foot = 1 if chart_mode == "oscilloscope" else 0
-    return base + (1 + chart + foot if chart else 0) + 2
+    chart itself, and the two border rows."""
+    return base + (1 + chart if chart else 0) + 2
 
 
 def _chart_rows_for(tier: str, chart_mode: str, room: int) -> int:
@@ -2636,7 +2638,7 @@ def _tier_fit(
             if sw < SERVING_NARROW_WIDTH
             else _chart_rows_for(tier, chart_mode, avail - (base + 2) - 1)
         )
-        serv_h = _serving_height(base, chart, chart_mode)
+        serv_h = _serving_height(base, chart)
         fits = node_h <= avail and serv_h <= avail
         return fits, cols, node_h, serv_h, chart
     if tier == "floor":
@@ -2652,7 +2654,18 @@ def _tier_fit(
         return fits, cols, node_h, serv_h, 0
     spare = avail - (base + 2 + GRID_GUTTER + node_h) - 1
     chart = 0 if width < SERVING_NARROW_WIDTH else _chart_rows_for(tier, chart_mode, spare)
-    serv_h = _serving_height(base, chart, chart_mode)
+    # The renderer moves a short stacked chart beside the metric rows once
+    # fewer than SERVING_SIDE_MIN_ROWS remain underneath. Mirror that choice
+    # here: a tier whose minimum stacked chart overflows its spare rows (or
+    # resolves below the side threshold) keeps its rows and gets no stacked
+    # chart, so the side layout can win over a denser/tiled fallback.
+    if (
+        _side_chart_width_ok(width)
+        and tier in ("roomy", "compact")
+        and (chart < SERVING_SIDE_MIN_ROWS or chart > max(0, spare))
+    ):
+        chart = 0
+    serv_h = _serving_height(base, chart)
     fits = serv_h + GRID_GUTTER + node_h <= avail
     return fits, cols, node_h, serv_h, chart
 
@@ -3347,13 +3360,37 @@ class DGXTop(App):
         """(tiled, tier) for a viewport. The tiled arrangement is used only
         when it reaches a tier at least as loose as the stacked one: a narrow
         right column must never densify the serving surface (the hero chart is
-        the priority). Ties prefer the tiled layout the request asks for."""
+        the priority). On an equal tier, the arrangement with richer node
+        cards wins; when both are equally rich, a wide-short stacked
+        side-chart layout that keeps its cards in fewer rows also beats the
+        tiled grid. Remaining ties prefer the tiled layout the request asks
+        for."""
         tiled = _arrangement(width)
         tier_t = _tier_for(n, width, height, True, self._models_n, self.settings.chart)
         tier_s = _tier_for(n, width, height, False, self._models_n, self.settings.chart)
-        if tiled and _TIER_RANK[tier_t] <= _TIER_RANK[tier_s]:
+        if not tiled:
+            return False, tier_s
+        rank_t = _TIER_RANK[tier_t]
+        rank_s = _TIER_RANK[tier_s]
+        if rank_t < rank_s:
             return True, tier_t
-        return False, tier_s
+        if rank_s < rank_t:
+            return False, tier_s
+        avail = height - WAYBAR_HEIGHT
+        rich_t, rows_t = _node_grid_shape(n, width, avail, tier_t, True)
+        rich_s, rows_s = _node_grid_shape(n, width, avail, tier_s, False)
+        if rich_s > rich_t:
+            return False, tier_s
+        if rich_s == rich_t:
+            *_, chart_s = _tier_fit(
+                n, width, avail, tier_s, False, self._models_n, self.settings.chart
+            )
+            stacked_side = (
+                tier_s in ("roomy", "compact") and _side_chart_width_ok(width) and chart_s == 0
+            )
+            if stacked_side and rows_s < rows_t:
+                return False, tier_s
+        return True, tier_t
 
     def _switch_layout(self, width: int, height: int) -> tuple[bool, int, int, bool, str]:
         """(fabric_rail, desk_width, tiles, tiled, tier). The rail is the
@@ -3400,8 +3437,7 @@ class DGXTop(App):
             # engine) is what sets the pane's height, so the chart takes the
             # difference and gains the resolution for it.
             base = _serving_base(tier, sw, self._models_n)
-            foot = 1 if self.settings.chart == "oscilloscope" else 0
-            chart = max(chart, max(serv_h, node_h, fabric_h) - 2 - base - 1 - foot)
+            chart = max(chart, max(serv_h, node_h, fabric_h) - 2 - base - 1)
         if (
             density == self.density
             and cols == self.cols

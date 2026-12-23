@@ -108,7 +108,7 @@ DEFAULT_METER_TREATMENT = "spark"
 metric, the densest read of a steady-state node."""
 DEFAULT_CHART = "oscilloscope"
 """Decode-chart renderer when the config states none: the instrumented
-oscilloscope (graticule, axis, edge markers, Δ slope). ``area`` is the
+oscilloscope (graticule, axis, edge markers). ``area`` is the
 reference footer, ``lines`` the legacy braille chart."""
 """Decode-chart renderers: the ramp area chart (the reference footer), the
 instrumented oscilloscope (default), and the legacy braille-fill line
