@@ -2027,14 +2027,15 @@ async def test_wide_short_pane_puts_the_chart_beside_the_rows(tmp_path: Path, mo
         assert body[0].startswith("gen ") and body[-1].startswith("kv ")
 
 
-@pytest.mark.parametrize("height", [22, 24])
+@pytest.mark.parametrize(("width", "height"), [(184, 22), (184, 24), (245, 22), (267, 22)])
 async def test_stacked_roomy_side_chart_layout_stays_triggerable(
-    tmp_path: Path, monkeypatch, height: int
+    tmp_path: Path, monkeypatch, width: int, height: int
 ):
     """The reference wide-short desk: full-width roomy SERVING hero with the
     chart beside its rows and one row of full node cards below. Fit must keep
-    this layout reachable across the short-height band rather than only at one
-    exact terminal height."""
+    this layout reachable across the short-height band and wide sizes rather
+    than letting a same-tier tiled/fabric layout steal it; the switch-bearing
+    fixture also exercises the fabric-rail qualification path."""
     import app as app_module
     from app import DGXTop, NodeBox, ServingBox, SwitchBox
 
@@ -2057,7 +2058,7 @@ async def test_stacked_roomy_side_chart_layout_stays_triggerable(
 
     monkeypatch.setattr(app_module, "poll_cluster", fake_poll)
     app = DGXTop()
-    async with app.run_test(size=(184, height)) as pilot:
+    async with app.run_test(size=(width, height)) as pilot:
         await pilot.pause()
         await pilot.pause()
         _seed_history_n(app, 6)

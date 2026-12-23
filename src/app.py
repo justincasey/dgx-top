@@ -2559,6 +2559,24 @@ def _node_grid_columns(n: int, grid_w: int, tiled: bool) -> int:
     return _node_layout(grid_w, n)[0]
 
 
+_NODE_GRAMMAR_RANK = {"text": 0, "meter": 1, "full": 2}
+
+
+def _node_grid_shape(n: int, width: int, avail: int, tier: str, tiled: bool) -> tuple[int, int]:
+    """(node-grammar richness, grid rows) for a layout candidate.
+
+    Mirrors ``_tier_fit``'s tile width and grammar choice so the equal-tier
+    tie-break measures the cards the renderer will actually paint. ``width``
+    is the desk width (SERVING + node column)."""
+    grid_w = width - _serving_tiled_width(width) - TILING_GUTTER if tiled else width
+    if tier == "floor":
+        cols = _floor_cols(grid_w, n, avail - SERVING_ROWS_FLOOR)
+    else:
+        cols = _node_grid_columns(n, grid_w, tiled)
+    grammar = _node_grammar(tier, _tile_width(grid_w, cols))
+    return _NODE_GRAMMAR_RANK[grammar], -(-n // cols)
+
+
 def _grid_height(n: int, cols: int, tile: int, tier: str) -> int:
     """Height of a node grid: ``tile`` rows per tile row, GRID_GUTTER blank
     rows between tile rows (floor packs bare table lines flush)."""
@@ -3342,13 +3360,37 @@ class DGXTop(App):
         """(tiled, tier) for a viewport. The tiled arrangement is used only
         when it reaches a tier at least as loose as the stacked one: a narrow
         right column must never densify the serving surface (the hero chart is
-        the priority). Ties prefer the tiled layout the request asks for."""
+        the priority). On an equal tier, the arrangement with richer node
+        cards wins; when both are equally rich, a wide-short stacked
+        side-chart layout that keeps its cards in fewer rows also beats the
+        tiled grid. Remaining ties prefer the tiled layout the request asks
+        for."""
         tiled = _arrangement(width)
         tier_t = _tier_for(n, width, height, True, self._models_n, self.settings.chart)
         tier_s = _tier_for(n, width, height, False, self._models_n, self.settings.chart)
-        if tiled and _TIER_RANK[tier_t] <= _TIER_RANK[tier_s]:
+        if not tiled:
+            return False, tier_s
+        rank_t = _TIER_RANK[tier_t]
+        rank_s = _TIER_RANK[tier_s]
+        if rank_t < rank_s:
             return True, tier_t
-        return False, tier_s
+        if rank_s < rank_t:
+            return False, tier_s
+        avail = height - WAYBAR_HEIGHT
+        rich_t, rows_t = _node_grid_shape(n, width, avail, tier_t, True)
+        rich_s, rows_s = _node_grid_shape(n, width, avail, tier_s, False)
+        if rich_s > rich_t:
+            return False, tier_s
+        if rich_s == rich_t:
+            *_, chart_s = _tier_fit(
+                n, width, avail, tier_s, False, self._models_n, self.settings.chart
+            )
+            stacked_side = (
+                tier_s in ("roomy", "compact") and _side_chart_width_ok(width) and chart_s == 0
+            )
+            if stacked_side and rows_s < rows_t:
+                return False, tier_s
+        return True, tier_t
 
     def _switch_layout(self, width: int, height: int) -> tuple[bool, int, int, bool, str]:
         """(fabric_rail, desk_width, tiles, tiled, tier). The rail is the
